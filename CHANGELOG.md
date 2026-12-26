@@ -6,6 +6,55 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Every v1.1.0 route, field and default is unchanged, and a test now holds them to
+it. This is also the first version checked against the real Calendar, Reminders
+and Notes in CI, on macOS 15 and 26, which is where most of the fixes come from.
+
+### Fixed
+
+- **Deleting an occurrence could leave it there, or bring back another.** When a
+  deletion leaves a series with a single repeat, EventKit turns it into one event
+  on the first date, even if that was the date being deleted or had been deleted
+  before. The API answered `{"deleted": true}` regardless. It now compares the
+  series before and after, and removes only what should not be there.
+- **`?limit=-1` ended the process.** On events and reminders it reached a Swift
+  call that traps on a negative count. It is a `400` now.
+- **Moving a reminder's `due` left its alert at the old time**, so it rang then
+  and not at the new one.
+- **An alert set to an exact moment was reported as `0` in
+  `alarms_minutes_before`.** It is now its real distance from the start.
+- **A shortcut that returned an image or a PDF came back as an empty `output`.**
+  The file is now in `output_base64`.
+- **`"notes": false` at the top level of the config did nothing, and the guide
+  told you to write it there.** The switch is `"modules": { "notes": false }`.
+  The guide and the skill are corrected, and `serve` and `doctor` now warn about
+  any key they ignore. **If you turned a module off following the guide, check
+  it: it is probably still on.**
+- **Paging through notes with bodies was suggested but impossible.** There was no
+  `offset`.
+- CI and releases ran on `macos-14`, which GitHub has retired.
+
+### Added
+
+- **Recurrence**, read and write, for events and reminders: every rule EventKit
+  supports, including "last Friday" and "last weekday of the month".
+- **Every kind of alert** (`alarms`): relative, at an exact moment, or on arriving
+  at or leaving a place, with a sound or an email.
+- **`structured_location`** on events, and `availability`, `external_id`,
+  `is_detached`, `occurrence_date`, `created` and attendee roles in replies.
+- **`clear`** on `PATCH`, to empty a field. `null` stays ignored, as it was.
+- **Create, rename, recolour and delete** calendars, reminder lists and Notes
+  folders. Deleting needs the exact name repeated in the query.
+- **Reminders**: `GET /v1/reminders/:id`, `start`, and filtering by completion
+  date.
+- **Notes**: attachments (list, add, download), moving a note, searching inside
+  notes, accounts, and `password_protected` and `shared`.
+- **Shortcuts**: `id` and folders in the listing, `input_files` and `output_type`.
+- `offset` on every listing, and `total` for events and reminders.
+- `POST /v1/system/refresh`, and `notes_automation` in the permissions report.
+- `scripts/integration-test.py`, which drives an installed server against the
+  real apps. Safe on a Mac with real data: it works only in what it creates.
+
 ## [1.1.0] — 2026-08-20
 
 The first release that runs. v1.0.0 could not start at all, and everything below

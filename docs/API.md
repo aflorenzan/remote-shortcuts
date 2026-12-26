@@ -84,6 +84,10 @@ Somebody has to be at the Mac to accept the prompts, which appear on its screen.
 `unanswered` means the prompt was raised and nobody responded — usually nobody
 was at the screen. That is different from `denied`, and has a different remedy.
 
+### `POST /v1/system/refresh`
+Asks macOS to pull iCloud, Google and the other remote accounts now. Returns
+`{"refreshing": true}` straight away: EventKit does not say when it finishes.
+
 ### `GET /v1/system/permissions`
 ```json
 {
@@ -107,6 +111,10 @@ Calendar/Reminders values:
 
 A `note` field appears alongside when a value needs explaining.
 
+`notes_automation` says whether the service may control Notes: `granted`,
+`denied`, `not_determined`, or `unknown` while Notes is not running.
+(`notes_app` only says it is installed.)
+
 ---
 
 ## Shortcuts
@@ -114,12 +122,16 @@ A `note` field appears alongside when a value needs explaining.
 ### `GET /v1/shortcuts`
 ```json
 {
-  "shortcuts": [{ "name": "Daily Briefing", "allowed": true }],
+  "shortcuts": [{ "name": "Daily Briefing", "allowed": true, "id": "0F5A…" }],
   "count": 1,
   "allow_list_active": false
 }
 ```
-`allowed` reflects `allowed_shortcuts` in your config.
+`allowed` reflects `allowed_shortcuts` in your config. `?folder=` takes a folder
+name or id, or `none` for shortcuts outside any folder.
+
+### `GET /v1/shortcuts/folders`
+`{ "folders": [{ "name": "Work", "id": "…" }], "count": 1 }`
 
 ### `POST /v1/shortcuts/run`
 
@@ -128,6 +140,8 @@ A `note` field appears alongside when a value needs explaining.
 | `name` | string, required | Exact shortcut name |
 | `input` | any, optional | A string is passed through; objects/arrays are re-encoded as JSON text |
 | `timeout` | number, optional | Seconds, 1–600. Defaults to `shortcut_timeout_seconds` |
+| `input_files` | array, optional | `[{ "filename": "scan.pdf", "base64": "…" }]`. The whole request must fit in `max_body_bytes` (1 MB by default) |
+| `output_type` | string, optional | A Uniform Type Identifier such as `public.png` or `com.adobe.pdf` |
 
 ```bash
 curl -X POST http://127.0.0.1:8787/v1/shortcuts/run \
@@ -147,6 +161,10 @@ curl -X POST http://127.0.0.1:8787/v1/shortcuts/run \
 `output_json` appears only when the shortcut's output parses as JSON — have
 your shortcut end in a *Text* action containing JSON and you can read fields
 directly in n8n.
+
+A shortcut that produces a file answers with `output_base64` and
+`output_bytes`. Pass `output_type` when you expect one: without it the Shortcuts
+CLI converts the result to text.
 
 `POST /v1/shortcuts/{name}/run` does the same with the name in the path
 (percent-encode spaces), for HTTP clients that find that easier.
@@ -168,6 +186,23 @@ Covers every account the Mac syncs — iCloud, Google, Exchange, CalDAV, local.
 }
 ```
 
+Each one also carries `is_default`, `is_immutable`, `source_id`, `source_type`
+and `supported_availabilities`.
+
+### `GET /v1/calendars/sources`
+The accounts calendars live in: `id`, `title`, `type`, `count`, `is_delegate`.
+
+### `POST /v1/calendars`
+`title` (required), `color` (`#1BADF8`), `source` (account name or id; defaults to
+the account of the default calendar).
+
+### `PATCH /v1/calendars/:id`
+`title`, `color` or both. Takes the `id`, never the title.
+
+### `DELETE /v1/calendars/:id?confirm_title=…`
+**Deletes every event in it, on every device that syncs the account.** The query
+must repeat the calendar's exact title.
+
 ### `GET /v1/calendars/events`
 
 | Query | Default | Notes |
@@ -177,6 +212,7 @@ Covers every account the Mac syncs — iCloud, Google, Exchange, CalDAV, local.
 | `calendars` | all | Comma-separated names or ids |
 | `q` | — | Case-insensitive match on title, notes, location |
 | `limit` | 250 | Max 1000 |
+| `offset` | 0 | Skip this many; `total` in the reply counts every match |
 
 Occurrences of a recurring series each carry their own composite `id` — see
 [Recurring series](#recurring-series) below.
@@ -202,8 +238,57 @@ curl -G http://127.0.0.1:8787/v1/calendars/events \
 | `time_zone` | string | e.g. `America/Santo_Domingo` |
 | `availability` | string | `busy`, `free`, `tentative`, `unavailable` |
 | `alarms_minutes_before` | number[] | `[10, 60]` → two alerts |
+| `alarms` | object[] | Every kind of alert; see [Alarms](#alarms). Instead of `alarms_minutes_before`, not with it |
+| `recurrence` | object | See [Recurrence rules](#recurrence-rules) |
+| `structured_location` | object | `{ "title", "latitude", "longitude", "radius" }`: a place Calendar can map |
 
 Returns `201` with the created event, including its `id`.
+
+Besides those fields, a returned event has `availability`, `created`,
+`external_id` (the server-side UID, the same on every device), `is_detached`,
+`occurrence_date`, and per attendee `role`, `type` and `is_current_user`.
+
+### Recurrence rules
+
+The same object for events and reminders, in requests and replies:
+
+```json
+{ "frequency": "monthly", "days_of_week": ["-1FR"], "until": "2027-12-31" }
+```
+
+| Field | Notes |
+| --- | --- |
+| `frequency` | `daily`, `weekly`, `monthly`, `yearly`. Required |
+| `interval` | Every N of them. Default 1 |
+| `days_of_week` | `MO` … `SU`. With a monthly or yearly rule, `1MO` is the first Monday and `-1FR` the last Friday |
+| `days_of_month` | Monthly. `-1` is the last day |
+| `months`, `weeks_of_year`, `days_of_year` | Yearly |
+| `set_positions` | Picks from the set the others produce: `MO`–`FR` with `[-1]` is the last weekday |
+| `count` or `until` | When it ends; neither means never. A bare `until` day is included |
+
+A selector that does not fit the frequency is a `400`. Changing the rule of an
+existing series needs `"span": "future_events"`.
+
+### Alarms
+
+Each has exactly one of the first three:
+
+| Field | Notes |
+| --- | --- |
+| `minutes_before` | Negative is after the start: `-540` on an all-day event is 9:00 that day |
+| `at` | An exact moment |
+| `on` | `arrive` or `leave`, with a `location` that has coordinates. Fires on devices that know where they are |
+| `sound`, `email` | Optional: a system sound name, or an address to mail instead |
+
+### Clearing a field
+
+`null` is ignored, because automation tools send it for an empty expression. To
+empty a field, name it on `PATCH`: `{ "clear": ["notes", "alarms"] }`.
+
+| | Can be cleared |
+| --- | --- |
+| Events | `location`, `notes`, `url`, `alarms`, `recurrence` |
+| Reminders | `notes`, `url`, `due`, `start`, `alarms`, `recurrence` |
 
 ### `PATCH /v1/calendars/events/:id`
 Same fields, all optional. Only what you send changes. Add `"span":
@@ -303,6 +388,13 @@ only a process holding the calendar grant can look. This is that process.
 ### `GET /v1/reminders/lists`
 Same shape as `/v1/calendars`.
 
+### `POST /v1/reminders/lists`, `PATCH` and `DELETE /v1/reminders/lists/:id`
+The same as for [calendars](#post-v1calendars), confirmation included.
+`GET /v1/reminders/sources` lists the accounts.
+
+### `GET /v1/reminders/:id`
+One reminder.
+
 ### `GET /v1/reminders`
 
 | Query | Notes |
@@ -310,6 +402,8 @@ Same shape as `/v1/calendars`.
 | `lists` | Comma-separated list names or ids |
 | `completed` | `true`/`false`. Omit for both |
 | `due_after`, `due_before` | Dates |
+| `completed_after`, `completed_before` | When it was ticked off. Implies `completed=true` |
+| `offset` | Skip this many; `total` in the reply counts every match |
 | `q` | Matches title and notes |
 | `limit` | Default 250, max 1000 |
 
@@ -323,9 +417,15 @@ Same shape as `/v1/calendars`.
 | `due` | date | A date with a time gets an alarm automatically, matching what the Reminders app does. A bare `yyyy-MM-dd` does not |
 | `priority` | 0–9 | 0 none, 1 high, 5 medium, 9 low |
 | `url` | string | |
+| `start` | date | When it becomes relevant |
+| `alarms` | object[] | See [Alarms](#alarms). Replaces the automatic one |
+| `recurrence` | object | See [Recurrence rules](#recurrence-rules). Needs a `due` |
+
+Replies add `due_all_day`, `external_id` and `is_recurring`.
 
 ### `PATCH /v1/reminders/:id`
-Any of the above, plus `completed`.
+Any of the above, plus `completed` and [`clear`](#clearing-a-field). Changing
+`due` moves the alert that marked the old time.
 
 ### `POST /v1/reminders/:id/complete`
 Marks it done. No body needed — the common case gets its own verb.
@@ -351,13 +451,30 @@ dictionary. Two consequences worth knowing:
 { "folders": [{ "id": "x-coredata://…", "name": "Notes", "note_count": 42, "account": "iCloud" }], "count": 1 }
 ```
 
+Folders also carry `shared`.
+
+### `GET /v1/notes/accounts`
+`id`, `name`, `default_folder`, `is_default`.
+
+### `POST /v1/notes/folders`
+`name` (required), `account`, `parent` (a folder name or id).
+
+### `PATCH /v1/notes/folders/:id`
+`name`. Takes the folder `id`.
+
+### `DELETE /v1/notes/folders/:id?confirm_name=…`
+Moves the folder and its notes to *Recently Deleted*. The query must repeat its
+exact name.
+
 ### `GET /v1/notes`
 
 | Query | Notes |
 | --- | --- |
 | `folder` | Exact folder name |
 | `q` | Substring of the note title |
+| `search_in` | `title` (default) or `body`, which reads every note and is slower |
 | `limit` | Default 50, max 500 |
+| `offset` | Skip this many. A page shorter than `limit` is the last one |
 | `include_body` | `true` to include HTML bodies (slower, and see the size limit below) |
 
 > **`include_body` is capped at 15 notes per call** (`max_notes_with_body`).
@@ -396,7 +513,8 @@ dictionary. Two consequences worth knowing:
 > reports a body's size without transferring it.
 
 ### `GET /v1/notes/:id`
-Returns the note including `body` (HTML) and `plain_text`.
+Returns the note including `body` (HTML), `plain_text`, `shared` and
+`password_protected` (a locked note otherwise reads as an empty one).
 
 | Query | Notes |
 | --- | --- |
@@ -436,7 +554,8 @@ unreachable because it is large.
 | `title` | string, required | Becomes the note's first line, which is what Notes shows as the title |
 | `body` | string | |
 | `format` | `text` (default) or `html` | `text` is escaped and line-broken for you |
-| `folder` | string | Defaults to the default folder |
+| `folder` | string | Name or id. Defaults to the default folder |
+| `account` | string | Where to look for `folder`, when several accounts have one by that name |
 
 ```bash
 curl -X POST http://127.0.0.1:8787/v1/notes \
@@ -445,13 +564,24 @@ curl -X POST http://127.0.0.1:8787/v1/notes \
 ```
 
 ### `PATCH /v1/notes/:id`
-Send at least one of `body` (replaces), `append`, `prepend`. `format` applies
-to all three.
+Send at least one of `body` (replaces), `append`, `prepend` or `folder` (moves
+it: a name or id). `format` applies to the first three. Moving a note to another
+account gives it a new `id`; use the one in the reply.
 
 Appending a line to a running log:
 ```json
 { "append": "\n- Called the supplier at 14:30", "format": "text" }
 ```
+
+### `GET /v1/notes/:id/attachments`
+`id`, `name`, `content_identifier`, `url`, `created`, `modified`.
+
+### `POST /v1/notes/:id/attachments`
+`{ "filename": "scan.pdf", "base64": "…" }`, within `max_body_bytes`.
+
+### `GET /v1/notes/attachments/:id`
+**The file itself, not JSON**, with its content type and name. In n8n set the
+node's response format to *File*. Links and tables have no file and answer `422`.
 
 ### `DELETE /v1/notes/:id`
 

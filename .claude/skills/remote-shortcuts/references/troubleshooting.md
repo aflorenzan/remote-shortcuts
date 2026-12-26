@@ -100,7 +100,7 @@ always, so check with `doctor` rather than assuming either way.
 | `allowed_origins` | `[]` | CIDRs. Empty means any address holding the token |
 | `loopback_only` | derived from `host` | Refuse anything but localhost |
 | `read_only` | `false` | Refuse all writes |
-| `calendars`, `reminders`, `notes`, `shortcuts` | `true` | Turn a module off and its routes disappear |
+| `modules` | all `true` | `{ "notes": false }` turns Notes off and its routes disappear. Also `calendars`, `reminders`, `shortcuts` |
 | `allowed_shortcuts` | `[]` | Empty means all |
 | `shortcut_timeout_seconds` | `120` | |
 | `request_timeout_seconds` | `30` | |

@@ -58,6 +58,7 @@ exempt from the query check so health probes can append cache-busters.
 | `GET /v1` | Every route this install exposes |
 | `GET /v1/health` | No auth. Point monitors here |
 | `GET /v1/system/permissions` | What the service holds |
+| `POST /v1/system/refresh` | Ask macOS to sync remote accounts now |
 | `POST /v1/system/permissions/request` | Ask the service to raise the macOS prompts. The only way to grant the service anything; somebody must be at the screen |
 | `GET /v1/diagnostics/event-resolution/:id` | Read-only. What `event(withIdentifier:)` returns for an id and which resolver branch fires |
 
@@ -70,7 +71,8 @@ list is indistinguishable from an empty calendar.
 
 | Route | Notes |
 | --- | --- |
-| `GET /v1/shortcuts` | List installed shortcuts |
+| `GET /v1/shortcuts` | List installed shortcuts; `?folder=` narrows it |
+| `GET /v1/shortcuts/folders` | |
 | `POST /v1/shortcuts/run` | Run one |
 | `POST /v1/shortcuts/{name}/run` | Same, name in the path (percent-encode spaces) |
 
@@ -81,6 +83,8 @@ list is indistinguishable from an empty calendar.
 | `name` | string, required | Exact shortcut name |
 | `input` | any | A string passes through; objects and arrays are re-encoded as JSON text |
 | `timeout` | number | Seconds, 1–600. Defaults to `shortcut_timeout_seconds` |
+| `input_files` | array | `[{"filename", "base64"}]` |
+| `output_type` | string | A UTI such as `public.png`; the file comes back in `output_base64` |
 
 Response carries `output`, `duration_seconds`, and `output_json` when the
 output parses as JSON. A missing shortcut is a `404`.
@@ -109,6 +113,7 @@ Covers every account the Mac syncs — iCloud, Google, Exchange, CalDAV, local.
 | `calendars` | all | Comma-separated names or ids. **Plural** |
 | `q` | — | Case-insensitive over title, notes, location |
 | `limit` | 250 | Max 1000 |
+| `offset` | 0 | `total` in the reply counts every match |
 
 `POST /v1/calendars/events`:
 
@@ -124,8 +129,17 @@ Covers every account the Mac syncs — iCloud, Google, Exchange, CalDAV, local.
 | `availability` | string | `busy`, `free`, `tentative`, `unavailable` |
 | `alarms_minutes_before` | number[] | `[10, 60]` gives two alerts |
 
-`attendees`, `organizer` and `recurrence` are not writable; sending them
-returns a `400` explaining why.
+| `alarms` | object[] | One of `minutes_before` (negative is after the start), `at`, or `on` (`arrive`/`leave`) with `location`. Not together with `alarms_minutes_before` |
+| `recurrence` | object | `frequency` plus `interval`, `days_of_week` (`MO`, `-1FR`), `days_of_month`, `months`, `set_positions`, and `count` or `until` |
+| `structured_location` | object | `title`, `latitude`, `longitude`, `radius` |
+
+`PATCH` also takes `clear`: names of fields to empty. Changing `recurrence` on an
+existing series needs `"span": "future_events"`. `attendees` and `organizer` are
+not writable; sending them returns a `400` explaining why.
+
+Calendars themselves: `GET /v1/calendars/sources`, `POST /v1/calendars` (`title`,
+`color`, `source`), `PATCH /v1/calendars/:id`, `DELETE
+/v1/calendars/:id?confirm_title=`. The same under `/v1/reminders/lists`.
 
 ## Recurring series
 
@@ -153,7 +167,8 @@ hardware; it is a guard, not a description.
 | Route | Notes |
 | --- | --- |
 | `GET /v1/reminders/lists` | |
-| `GET /v1/reminders` | `lists`, `completed`, `due_after`, `due_before`, `q`, `limit` |
+| `GET /v1/reminders` | `lists`, `completed`, `due_after`, `due_before`, `completed_after`, `completed_before`, `q`, `limit`, `offset` |
+| `GET /v1/reminders/:id` | One reminder |
 | `POST /v1/reminders` | |
 | `PATCH /v1/reminders/:id` | Any create field, plus `completed` |
 | `POST /v1/reminders/:id/complete` | No body needed |
@@ -169,16 +184,23 @@ hardware; it is a guard, not a description.
 | `due` | date | A date **with a time** gets an alarm automatically, as the Reminders app does. A bare `yyyy-MM-dd` does not |
 | `priority` | 0–9 | 0 none, 1 high, 5 medium, 9 low |
 | `url` | string | |
+| `start` | date | |
+| `alarms`, `recurrence` | | As for events. `recurrence` needs a `due` |
 
 ## Notes
 
 | Route | Notes |
 | --- | --- |
 | `GET /v1/notes/folders` | Folders per account |
-| `GET /v1/notes` | `folder`, `q`, `limit`, `include_body` |
+| `GET /v1/notes/accounts` | |
+| `POST /v1/notes/folders` | `name`, `account`, `parent` |
+| `PATCH`, `DELETE /v1/notes/folders/:id` | `name`; deleting needs `?confirm_name=` |
+| `GET /v1/notes` | `folder`, `q`, `search_in` (`title`/`body`), `limit`, `offset`, `include_body` |
+| `GET`, `POST /v1/notes/:id/attachments` | List; add with `filename` and `base64` |
+| `GET /v1/notes/attachments/:id` | The file itself, not JSON |
 | `GET /v1/notes/:id` | `include_body` |
 | `POST /v1/notes` | |
-| `PATCH /v1/notes/:id` | At least one of `body`, `append`, `prepend` |
+| `PATCH /v1/notes/:id` | At least one of `body`, `append`, `prepend`, `folder` (moves it) |
 | `DELETE /v1/notes/:id` | Moves to Recently Deleted |
 
 Ids contain slashes (`x-coredata://UUID/ICNote/p123`) — percent-encode them.
