@@ -5,9 +5,9 @@
 ## How it was verified
 
 <!--
-Say what you actually ran. CI covers the unit tests and the supply-chain audit;
-anything touching EventKit, Notes or Shortcuts needs a real Mac, so describe
-what you exercised by hand and what you did not.
+Say what you actually ran. CI covers the unit tests, the supply-chain audit and
+the real apps with local accounts. Synced accounts and running a shortcut need a
+person at a Mac, so describe what you exercised by hand and what you did not.
 -->
 
 - [ ] `make test`

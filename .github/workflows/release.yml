@@ -104,7 +104,7 @@ jobs:
   release:
     name: Build and publish
     needs: [tag, audit]
-    runs-on: macos-14
+    runs-on: macos-15
     permissions:
       contents: write      # create the release and upload assets
       id-token: write      # sign the provenance attestation
