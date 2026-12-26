@@ -181,4 +181,12 @@ final class SpanOutcomeTests: XCTestCase {
             )
         )
     }
+
+    /// Two occurrences at one moment and one deleted leaves one, so the other
+    /// must not be mistaken for something EventKit brought back.
+    func testRemainingCountsOccurrencesSharingAStart() {
+        let a = Date(timeIntervalSince1970: 0), b = Date(timeIntervalSince1970: 100)
+        XCTAssertEqual(SpanOutcome.remaining([a, b, b], afterDeleting: b), [a: 1, b: 1])
+        XCTAssertEqual(SpanOutcome.remaining([a], afterDeleting: a), [a: 0])
+    }
 }

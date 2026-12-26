@@ -1,3 +1,4 @@
+import CoreServices
 import Foundation
 
 /// Apple Notes access.
@@ -104,6 +105,9 @@ public final class NotesService: @unchecked Sendable {
         if message.contains("REMOTE_SHORTCUTS_NOT_FOUND") {
             return .notFound("No matching note or folder")
         }
+        if message.contains("REMOTE_SHORTCUTS_AMBIGUOUS_FOLDER") {
+            return .unprocessable("More than one Notes folder has that name. Use its 'id' from GET /v1/notes/folders, or say which 'account'.")
+        }
         if lowered.contains("-1728") {
             return .upstreamFailure(
                 "Apple Notes could not read a property (-1728). This is a fault in the script, not a missing item: \(message.isEmpty ? "no detail" : message)"
@@ -146,6 +150,19 @@ public final class NotesService: @unchecked Sendable {
         return Int(output.trimmingCharacters(in: .whitespaces)) ?? 0
     }
 
+    /// Whether macOS lets this process script Notes, without prompting.
+    /// `isAvailable` only says the app is installed.
+    public static func automationAccess() -> String {
+        guard let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.Notes").aeDesc else { return "unknown" }
+        switch Int(AEDeterminePermissionToAutomateTarget(target, AEEventClass(typeWildCard), AEEventID(typeWildCard), false)) {
+        case Int(noErr): return "granted"
+        case errAEEventNotPermitted: return "denied"
+        case -1744: return "not_determined" // errAEEventWouldRequireUserConsent
+        case procNotFound: return "unknown" // Notes is not running, so macOS will not say.
+        default: return "unknown"
+        }
+    }
+
     // MARK: - Folders
 
     public func listFolders() throws -> [[String: Any]] {
@@ -156,8 +173,92 @@ public final class NotesService: @unchecked Sendable {
                 "name": NotesService.field(record, 1),
                 "note_count": Int(NotesService.field(record, 2)) ?? 0,
                 "account": NotesService.field(record, 3),
+                "shared": NotesService.field(record, 4) == "true",
             ]
         }
+    }
+
+    public func listAccounts() throws -> [[String: Any]] {
+        NotesService.parseRecords(try run(Scripts.listAccounts, [])).map { record in
+            [
+                "id": NotesService.field(record, 0),
+                "name": NotesService.field(record, 1),
+                "default_folder": NotesService.field(record, 2),
+                "is_default": NotesService.field(record, 3) == "true",
+            ]
+        }
+    }
+
+    public func createFolder(name: String, account: String?, parent: String?) throws -> [String: Any] {
+        let identifier = try run(Scripts.createFolder, [name, account ?? "", parent ?? ""])
+        return ["id": identifier.trimmingCharacters(in: .whitespacesAndNewlines), "name": name]
+    }
+
+    public func renameFolder(id: String, name: String) throws -> [String: Any] {
+        _ = try run(Scripts.renameFolder, [id, name])
+        return ["id": id, "name": name]
+    }
+
+    /// Takes its notes along to Recently Deleted, so the caller repeats the
+    /// name; the comparison happens in the same script that deletes.
+    public func deleteFolder(id: String, confirmName: String?) throws {
+        let outcome = try run(Scripts.deleteFolder, [id, confirmName ?? ""])
+        guard outcome.trimmingCharacters(in: .whitespacesAndNewlines) == "ok" else {
+            throw APIError.badRequest("Deleting a folder deletes the notes in it. Repeat its exact name in the query to confirm: ?confirm_name=…")
+        }
+    }
+
+    // MARK: - Attachments
+
+    public func listAttachments(noteID: String) throws -> [[String: Any]] {
+        NotesService.parseRecords(try run(Scripts.listAttachments, [noteID])).map { record in
+            func text(_ index: Int) -> Any {
+                let value = NotesService.field(record, index)
+                return value.isEmpty ? NSNull() : value
+            }
+            return [
+                "id": NotesService.field(record, 0),
+                "name": text(1),
+                "content_identifier": text(2),
+                "url": text(3),
+                "created": NotesService.appleDate(NotesService.field(record, 4)),
+                "modified": NotesService.appleDate(NotesService.field(record, 5)),
+            ]
+        }
+    }
+
+    public struct AttachmentFile {
+        public let name: String
+        public let data: Data
+    }
+
+    /// shortcut: the file is held in memory, so 50 MB is the ceiling; stream it
+    /// from disk if larger attachments are ever needed.
+    static let maxAttachmentBytes = 50_000_000
+
+    public func attachment(id: String) throws -> AttachmentFile {
+        let scratch = try TemporaryDirectory()
+        defer { scratch.cleanUp() }
+        let file = scratch.url.appendingPathComponent("attachment")
+        let name = try run(Scripts.saveAttachment, [id, file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Notes may add an extension, or write a package; take what it wrote.
+        guard let written = try FileManager.default.contentsOfDirectory(at: scratch.url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]).first,
+              let values = try? written.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]), values.isRegularFile == true else {
+            throw APIError.unprocessable("This attachment has no file to download. Links, tables and drawings live inside the note; see 'url' in the attachment list.")
+        }
+        guard values.fileSize ?? 0 <= NotesService.maxAttachmentBytes else {
+            throw APIError.payloadTooLarge("This attachment is larger than \(NotesService.maxAttachmentBytes / 1_000_000) MB. Open it in Notes.app.")
+        }
+        return AttachmentFile(name: name.isEmpty ? written.lastPathComponent : name, data: try Data(contentsOf: written))
+    }
+
+    public func addAttachment(noteID: String, filename: String, data: Data) throws -> [[String: Any]] {
+        let scratch = try TemporaryDirectory()
+        defer { scratch.cleanUp() }
+        let file = scratch.url.appendingPathComponent(try ShortcutsService.safeFilename(filename))
+        try data.write(to: file)
+        _ = try run(Scripts.addAttachment, [noteID, file.path])
+        return try listAttachments(noteID: noteID)
     }
 
     // MARK: - Notes
@@ -166,13 +267,16 @@ public final class NotesService: @unchecked Sendable {
         folder: String?,
         search: String?,
         limit: Int,
-        includeBody: Bool
+        includeBody: Bool,
+        offset: Int = 0,
+        searchBody: Bool = false
     ) throws -> [[String: Any]] {
         let output = try run(
             Scripts.listNotes,
             [
                 folder ?? "", search ?? "", String(max(1, min(limit, 500))),
                 includeBody ? "1" : "0", String(max(0, bodyBudgetBytes)),
+                String(max(0, offset)), searchBody ? "1" : "0",
             ]
         )
         return NotesService.parseRecords(output).map { record in
@@ -231,6 +335,9 @@ public final class NotesService: @unchecked Sendable {
             "folder": NotesService.field(record, 2),
             "created": NotesService.appleDate(NotesService.field(record, 3)),
             "modified": NotesService.appleDate(NotesService.field(record, 4)),
+            "shared": NotesService.field(record, 8) == "true",
+            // A locked note reads as an empty one; this is how to tell.
+            "password_protected": NotesService.field(record, 9) == "true",
         ]
         guard includeBody else { return payload }
         if let omitted = NotesService.omissionNote(NotesService.field(record, 7)) {
@@ -244,12 +351,12 @@ public final class NotesService: @unchecked Sendable {
 
     /// `body` is HTML — Notes stores rich text and renders the markup it is
     /// given. Callers sending plain text get it escaped and wrapped first.
-    public func createNote(title: String, body: String, folder: String?, isHTML: Bool) throws -> [String: Any] {
+    public func createNote(title: String, body: String, folder: String?, isHTML: Bool, account: String? = nil) throws -> [String: Any] {
         let html = isHTML ? body : NotesService.plainTextToHTML(body)
         // Notes derives the visible title from the first line of the body, so
         // the title is prepended as a heading rather than set as a property.
         let document = "<h1>\(NotesService.escapeHTML(title))</h1>\n\(html)"
-        let output = try run(Scripts.createNote, [title, document, folder ?? ""])
+        let output = try run(Scripts.createNote, [title, document, folder ?? "", account ?? ""])
         // The script returns "<id><FS><folder it used>", so the folder is known
         // without scanning for it.
         let parts = output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -267,6 +374,8 @@ public final class NotesService: @unchecked Sendable {
         public var append: String?
         public var prepend: String?
         public var isHTML: Bool = true
+        /// Moves the note. A folder name or id.
+        public var folder: String?
         public init() {}
     }
 
@@ -282,7 +391,10 @@ public final class NotesService: @unchecked Sendable {
         if edit.append != nil || edit.prepend != nil {
             _ = try run(Scripts.appendBody, [id, markup(edit.append), markup(edit.prepend)])
         }
-        return try note(id: id)
+        guard let folder = edit.folder else { return try note(id: id) }
+        // Moving to another account gives the note a new id.
+        let moved = try run(Scripts.moveNote, [id, folder]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return try note(id: moved.isEmpty ? id : moved)
     }
 
     public func deleteNote(id: String) throws {
@@ -316,8 +428,6 @@ public final class NotesService: @unchecked Sendable {
 
 // MARK: - Scripts
 
-/// Every script here is a constant. Values reach them through `argv` only.// MARK: - Scripts
-
 /// Every script here is a constant. Values reach them through `argv` only.
 ///
 /// ## The specifier rule
@@ -339,7 +449,7 @@ public final class NotesService: @unchecked Sendable {
 /// per-note access. It is slower, but a slow correct answer beats a 404, and
 /// the fallback logs `RS_BULK_FALLBACK` to stderr so the degradation is
 /// visible rather than silent.
-private enum Scripts {
+enum Scripts {
     /// Shared prelude.
     ///
     /// Handlers only. A script with an explicit `on run` handler may not also
@@ -373,6 +483,232 @@ private enum Scripts {
     end pad
     """
 
+    /// Everything `run` can be given, so a test can compile each one against the
+    /// real Notes dictionary.
+    static let all: [String: String] = [
+        "countFolders": countFolders, "listFolders": listFolders, "listNotes": listNotes, "getNote": getNote,
+        "createNote": createNote, "replaceBody": replaceBody, "appendBody": appendBody, "deleteNote": deleteNote,
+        "listAccounts": listAccounts, "createFolder": createFolder, "renameFolder": renameFolder,
+        "deleteFolder": deleteFolder, "moveNote": moveNote, "listAttachments": listAttachments,
+        "saveAttachment": saveAttachment, "addAttachment": addAttachment,
+    ]
+
+    private static let resolveNote = """
+    on resolveNote(noteID)
+        tell application "Notes"
+            try
+                set theNote to note id noteID
+                set probe to (name of theNote)
+                return theNote
+            end try
+            set matches to (notes whose id is noteID)
+            if (count of matches) is 0 then
+                error "REMOTE_SHORTCUTS_NOT_FOUND" number -1728
+            end if
+            return item 1 of matches
+        end tell
+    end resolveNote
+    """
+
+    /// A folder by id, or by name within one account or all of them. A name in
+    /// more than one place is an error: writing to whichever came first is a
+    /// wrong answer that looks like a right one.
+    private static let resolveFolder = """
+    on resolveFolder(folderRef, accountName)
+        tell application "Notes"
+            if folderRef starts with "x-coredata:" then
+                try
+                    set theFolder to folder id folderRef
+                    set probe to (name of theFolder)
+                    return theFolder
+                on error message number code
+                    -- Only "can't get it" means missing; a refused permission
+                    -- must not read as a 404.
+                    if code is not -1728 then error message number code
+                    error "REMOTE_SHORTCUTS_NOT_FOUND" number -1728
+                end try
+            end if
+            set foundID to ""
+            repeat with a from 1 to (count of accounts)
+                if accountName is "" or ((name of account a) as text) is accountName then
+                    set idList to (id of folders of account a)
+                    set nameList to (name of folders of account a)
+                    repeat with i from 1 to (count of idList)
+                        if ((item i of nameList) as text) is folderRef then
+                            if foundID is not "" then error "REMOTE_SHORTCUTS_AMBIGUOUS_FOLDER"
+                            set foundID to ((item i of idList) as text)
+                        end if
+                    end repeat
+                end if
+            end repeat
+            if foundID is "" then error "REMOTE_SHORTCUTS_NOT_FOUND" number -1728
+            return folder id foundID
+        end tell
+    end resolveFolder
+    """
+
+    static let listAccounts = """
+    \(prelude)
+    on run argv
+        set output to ""
+        tell application "Notes"
+            set defaultID to ((id of default account) as text)
+            repeat with a from 1 to (count of accounts)
+                set accountID to ((id of account a) as text)
+                set folderName to ""
+                try
+                    set theFolder to default folder of account a
+                    set folderName to ((name of theFolder) as text)
+                end try
+                set output to output & accountID & fieldSep & ((name of account a) as text) & fieldSep & ¬
+                    folderName & fieldSep & ((accountID is defaultID) as text) & recordSep
+            end repeat
+        end tell
+        return output
+    end run
+    """
+
+    /// argv: 1 name, 2 account name (may be ""), 3 parent folder (may be "").
+    static let createFolder = """
+    \(prelude)
+    \(resolveFolder)
+    on run argv
+        set folderName to item 1 of argv
+        set accountName to item 2 of argv
+        set parentRef to item 3 of argv
+        tell application "Notes"
+            if parentRef is not "" then
+                set target to my resolveFolder(parentRef, accountName)
+            else if accountName is not "" then
+                set target to account accountName
+            else
+                set target to default account
+            end if
+            set newFolder to make new folder at target with properties {name:folderName}
+            return ((id of newFolder) as text)
+        end tell
+    end run
+    """
+
+    /// argv: 1 folder id, 2 new name.
+    static let renameFolder = """
+    \(prelude)
+    \(resolveFolder)
+    on run argv
+        tell application "Notes"
+            set name of (my resolveFolder(item 1 of argv, "")) to (item 2 of argv)
+        end tell
+        return "ok"
+    end run
+    """
+
+    /// argv: 1 folder id, 2 its name, repeated by the caller.
+    static let deleteFolder = """
+    \(prelude)
+    \(resolveFolder)
+    on run argv
+        tell application "Notes"
+            set theFolder to my resolveFolder(item 1 of argv, "")
+            considering case
+                if ((name of theFolder) as text) is not (item 2 of argv) then return "mismatch"
+            end considering
+            delete theFolder
+        end tell
+        return "ok"
+    end run
+    """
+
+    /// argv: 1 note id, 2 folder name or id. Returns the id after the move.
+    static let moveNote = """
+    \(prelude)
+    \(resolveNote)
+    \(resolveFolder)
+    on run argv
+        tell application "Notes"
+            set theNote to my resolveNote(item 1 of argv)
+            set theFolder to my resolveFolder(item 2 of argv, "")
+            set moved to move theNote to theFolder
+            try
+                return ((id of moved) as text)
+            end try
+        end tell
+        return ""
+    end run
+    """
+
+    /// argv: 1 note id.
+    static let listAttachments = """
+    \(prelude)
+    \(resolveNote)
+    on run argv
+        set output to ""
+        tell application "Notes"
+            set theNote to my resolveNote(item 1 of argv)
+            repeat with i from 1 to (count of attachments of theNote)
+                set theItem to attachment i of theNote
+                set itemName to ""
+                set itemCID to ""
+                set itemURL to ""
+                set createdAt to missing value
+                set modifiedAt to missing value
+                -- Each on its own: a table has no name, a photo has no URL.
+                try
+                    if (name of theItem) is not missing value then set itemName to ((name of theItem) as text)
+                end try
+                try
+                    if (content identifier of theItem) is not missing value then set itemCID to ((content identifier of theItem) as text)
+                end try
+                try
+                    if (URL of theItem) is not missing value then set itemURL to ((URL of theItem) as text)
+                end try
+                try
+                    set createdAt to (creation date of theItem)
+                    set modifiedAt to (modification date of theItem)
+                end try
+                set output to output & ((id of theItem) as text) & fieldSep & itemName & fieldSep & itemCID & fieldSep & ¬
+                    itemURL & fieldSep & my isoDate(createdAt) & fieldSep & my isoDate(modifiedAt) & recordSep
+            end repeat
+        end tell
+        return output
+    end run
+    """
+
+    /// argv: 1 attachment id, 2 destination path. Returns the file's name.
+    static let saveAttachment = """
+    \(prelude)
+    on run argv
+        tell application "Notes"
+            set itemName to ""
+            try
+                set theItem to attachment id (item 1 of argv)
+                set itemID to (id of theItem)
+            on error message number code
+                if code is not -1728 then error message number code
+                error "REMOTE_SHORTCUTS_NOT_FOUND" number -1728
+            end try
+            try
+                if (name of theItem) is not missing value then set itemName to ((name of theItem) as text)
+            end try
+            save theItem in (POSIX file (item 2 of argv))
+            return itemName
+        end tell
+    end run
+    """
+
+    /// argv: 1 note id, 2 path of the file to attach.
+    static let addAttachment = """
+    \(prelude)
+    \(resolveNote)
+    on run argv
+        set theFile to (POSIX file (item 2 of argv))
+        tell application "Notes"
+            set theNote to my resolveNote(item 1 of argv)
+            make new attachment at end of attachments of theNote with data theFile
+        end tell
+        return "ok"
+    end run
+    """
+
     static let countFolders = """
     \(prelude)
     on run argv
@@ -403,6 +739,10 @@ private enum Scripts {
             tell application "Notes"
                 set accountName to ((name of account a) as text)
                 set folderCount to (count of folders of account a)
+                set sharedList to {}
+                try
+                    if folderCount > 0 then set sharedList to (shared of folders of account a)
+                end try
             end tell
 
             repeat with i from 1 to folderCount
@@ -411,8 +751,10 @@ private enum Scripts {
                     set folderName to ((name of folder i of account a) as text)
                     set noteTotal to ((count of notes of folder i of account a) as text)
                 end tell
+                set sharedFlag to ""
+                if i ≤ (count of sharedList) then set sharedFlag to ((item i of sharedList) as text)
                 set output to output & folderID & fieldSep & folderName & fieldSep & ¬
-                    noteTotal & fieldSep & accountName & recordSep
+                    noteTotal & fieldSep & accountName & fieldSep & sharedFlag & recordSep
             end repeat
         end repeat
         return output
@@ -456,6 +798,8 @@ private enum Scripts {
         -- inside osascript, because the reply is written in one go at the end:
         -- by the time the pipe knows it is too big, all the work is done.
         set budgetLeft to (item 5 of argv) as integer
+        set toSkip to (item 6 of argv) as integer
+        set searchBodies to ((item 7 of argv) is "1")
 
         set output to ""
         set emitted to 0
@@ -481,7 +825,9 @@ private enum Scripts {
                             set matchedFolder to true
 
                             tell application "Notes"
-                                if searchText is not "" then
+                                if searchText is not "" and searchBodies then
+                                    set candidates to a reference to (notes of folder i of account a whose plaintext contains searchText)
+                                else if searchText is not "" then
                                     set candidates to a reference to (notes of folder i of account a whose name contains searchText)
                                 else
                                     set candidates to a reference to (notes of folder i of account a)
@@ -489,7 +835,16 @@ private enum Scripts {
                                 set noteCount to (count of candidates)
                             end tell
 
+                            -- Whole folders before the requested page cost one
+                            -- count, not a property fetch.
+                            if noteCount ≤ toSkip then
+                                set toSkip to toSkip - noteCount
+                                set noteCount to 0
+                            end if
+
                             if noteCount > 0 then
+                                set firstIndex to toSkip + 1
+                                set toSkip to 0
                                 set idList to {}
                                 set nameList to {}
                                 set createdList to {}
@@ -518,8 +873,9 @@ private enum Scripts {
                                     end tell
                                 end try
 
-                                set wanted to (count of idList)
+                                set wanted to (count of idList) - firstIndex + 1
                                 if (emitted + wanted) > maxCount then set wanted to (maxCount - emitted)
+                                set lastIndex to firstIndex + wanted - 1
 
                                 -- Bodies are asked for separately, with their own
                                 -- try, so an oversized reply (-1741, a limit on
@@ -540,14 +896,18 @@ private enum Scripts {
                                         log "RS_BULK_FALLBACK bodies: " & bodyError
                                         set bodyList to {}
                                         tell application "Notes"
-                                            repeat with k from 1 to wanted
-                                                set end of bodyList to ((body of (item k of candidates)) as text)
+                                            repeat with k from 1 to lastIndex
+                                                if k < firstIndex then
+                                                    set end of bodyList to ""
+                                                else
+                                                    set end of bodyList to ((body of (item k of candidates)) as text)
+                                                end if
                                             end repeat
                                         end tell
                                     end try
                                 end if
 
-                                repeat with k from 1 to wanted
+                                repeat with k from firstIndex to lastIndex
                                     set bodyField to ""
                                     set omitField to ""
                                     if wantBody and (k ≤ (count of bodyList)) then
@@ -613,6 +973,8 @@ private enum Scripts {
         set omitted to ""
         set folderName to folderHint
         set gotProperties to false
+        set sharedFlag to ""
+        set lockedFlag to ""
 
         tell application "Notes"
             set resolved to false
@@ -657,6 +1019,8 @@ private enum Scripts {
                             set folderName to ((name of theContainer) as text)
                         end try
                     end if
+                    set sharedFlag to ((shared of props) as text)
+                    set lockedFlag to ((password protected of props) as text)
                     set gotProperties to true
                 on error propsError
                     log "RS_PROPS_FALLBACK: " & propsError
@@ -666,6 +1030,10 @@ private enum Scripts {
             if gotProperties is false then
                 set createdAt to (creation date of theNote)
                 set modifiedAt to (modification date of theNote)
+                try
+                    set sharedFlag to ((shared of theNote) as text)
+                    set lockedFlag to ((password protected of theNote) as text)
+                end try
                 if wantBody then
                     set rawBody to ((body of theNote) as text)
                     set rawPlain to ((plaintext of theNote) as text)
@@ -709,7 +1077,8 @@ private enum Scripts {
 
         return noteID & fieldSep & noteName & fieldSep & folderName & fieldSep & ¬
             my isoDate(createdAt) & fieldSep & my isoDate(modifiedAt) & fieldSep & ¬
-            noteBody & fieldSep & notePlain & fieldSep & omitted & recordSep
+            noteBody & fieldSep & notePlain & fieldSep & omitted & fieldSep & ¬
+            sharedFlag & fieldSep & lockedFlag & recordSep
     end run
 
     -- Reads the note's container directly. ~0.35s against ~1.9s for the scan.
@@ -764,12 +1133,28 @@ private enum Scripts {
     """
 
     /// argv: 1 title (unused by Notes but kept for clarity), 2 HTML body,
-    ///       3 folder name (may be "" for the default folder).
+    ///       3 folder name or id (may be "" for the default folder),
+    ///       4 account name (may be "" to search every account).
     static let createNote = """
     \(prelude)
+    \(resolveFolder)
     on run argv
         set noteBody to item 2 of argv
         set folderName to item 3 of argv
+        set accountName to item 4 of argv
+
+        if accountName is not "" or folderName starts with "x-coredata:" then
+            tell application "Notes"
+                if folderName is "" then
+                    set targetFolder to default folder of account accountName
+                else
+                    set targetFolder to my resolveFolder(folderName, accountName)
+                end if
+                set newNote to make new note at targetFolder with properties {body:noteBody}
+                set usedFolder to ((name of targetFolder) as text)
+                return ((id of newNote) as text) & fieldSep & usedFolder
+            end tell
+        end if
 
         tell application "Notes"
             if folderName is not "" then
@@ -803,6 +1188,7 @@ private enum Scripts {
     /// argv: 1 note id, 2 replacement HTML.
     static let replaceBody = """
     \(prelude)
+    \(resolveNote)
     on run argv
         set noteID to item 1 of argv
         set newBody to item 2 of argv
@@ -811,26 +1197,12 @@ private enum Scripts {
         end tell
         return "ok"
     end run
-
-    on resolveNote(noteID)
-        tell application "Notes"
-            try
-                set theNote to note id noteID
-                set probe to (name of theNote)
-                return theNote
-            end try
-            set matches to (notes whose id is noteID)
-            if (count of matches) is 0 then
-                error "REMOTE_SHORTCUTS_NOT_FOUND" number -1728
-            end if
-            return item 1 of matches
-        end tell
-    end resolveNote
     """
 
     /// argv: 1 note id, 2 HTML to append (may be ""), 3 HTML to prepend (may be "").
     static let appendBody = """
     \(prelude)
+    \(resolveNote)
     on run argv
         set noteID to item 1 of argv
         set appendHTML to item 2 of argv
@@ -844,26 +1216,12 @@ private enum Scripts {
         end tell
         return "ok"
     end run
-
-    on resolveNote(noteID)
-        tell application "Notes"
-            try
-                set theNote to note id noteID
-                set probe to (name of theNote)
-                return theNote
-            end try
-            set matches to (notes whose id is noteID)
-            if (count of matches) is 0 then
-                error "REMOTE_SHORTCUTS_NOT_FOUND" number -1728
-            end if
-            return item 1 of matches
-        end tell
-    end resolveNote
     """
 
     /// argv: 1 note id. Notes moves deletions to "Recently Deleted".
     static let deleteNote = """
     \(prelude)
+    \(resolveNote)
     on run argv
         set noteID to item 1 of argv
         tell application "Notes"
@@ -871,20 +1229,5 @@ private enum Scripts {
         end tell
         return "ok"
     end run
-
-    on resolveNote(noteID)
-        tell application "Notes"
-            try
-                set theNote to note id noteID
-                set probe to (name of theNote)
-                return theNote
-            end try
-            set matches to (notes whose id is noteID)
-            if (count of matches) is 0 then
-                error "REMOTE_SHORTCUTS_NOT_FOUND" number -1728
-            end if
-            return item 1 of matches
-        end tell
-    end resolveNote
     """
 }

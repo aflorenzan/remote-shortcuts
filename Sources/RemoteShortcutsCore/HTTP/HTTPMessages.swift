@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 public enum HTTPStatus: Int {
     case ok = 200
@@ -169,6 +170,24 @@ public struct HTTPRequest {
         return value
     }
 
+    /// A `limit` or `offset`. Never negative: `prefix(-1)` traps, so
+    /// `?limit=-1` used to take the whole server down.
+    public func queryCount(_ name: String, default fallback: Int, max ceiling: Int = .max) throws -> Int {
+        let value = try queryInt(name) ?? fallback
+        guard value >= 0 else { throw APIError.badRequest("Query parameter '\(name)' must be 0 or more") }
+        return min(value, ceiling)
+    }
+
+    /// An id Notes issued. Folders can also be found by name, which is not good
+    /// enough for renaming or deleting one.
+    public func noteObjectID() throws -> String {
+        let id = try parameter("id")
+        guard id.hasPrefix("x-coredata:") else {
+            throw APIError.badRequest("This endpoint takes an 'id' (x-coredata://…), not a name. Percent-encode it.")
+        }
+        return id
+    }
+
     public func queryBool(_ name: String) throws -> Bool? {
         guard let raw = query[name]?.lowercased() else { return nil }
         switch raw {
@@ -219,6 +238,16 @@ public struct HTTPResponse {
         var response = HTTPResponse.json(["error": payload], status: error.status)
         response.headers.merge(error.headers) { _, new in new }
         return response
+    }
+
+    public static func file(_ data: Data, name: String) -> HTTPResponse {
+        let type = UTType(filenameExtension: (name as NSString).pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        // RFC 5987: percent-encoded UTF-8, so no name can break out of the header.
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "attachment"
+        return HTTPResponse(
+            headers: ["Content-Type": type, "Content-Disposition": "attachment; filename*=UTF-8''\(encoded)"],
+            body: data
+        )
     }
 
     public static let noContent = HTTPResponse(status: .noContent)

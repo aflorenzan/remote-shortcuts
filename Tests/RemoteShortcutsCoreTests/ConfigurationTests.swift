@@ -120,6 +120,16 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertThrowsError(try withConfigDir { try ConfigurationLoader.load(environment: environment()) })
     }
 
+    /// `"notes": false` belongs under `modules`. At the top level it does
+    /// nothing, and the guide told people to put it there.
+    func testMisplacedModuleSwitchWarns() throws {
+        try writeConfig(["token": TokenGenerator.generate(), "notes": false, "prot": 1])
+        let result = try withConfigDir { try ConfigurationLoader.load(environment: environment()) }
+        XCTAssertTrue(result.configuration.modules.notes)
+        XCTAssertTrue(result.warnings.contains { $0.contains("'notes'") && $0.contains("still enabled") })
+        XCTAssertTrue(result.warnings.contains { $0.contains("'prot'") })
+    }
+
     func testInvalidPortIsRejected() throws {
         try writeConfig(["token": TokenGenerator.generate()])
         XCTAssertThrowsError(try withConfigDir {

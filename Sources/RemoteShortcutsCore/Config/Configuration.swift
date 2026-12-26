@@ -152,6 +152,15 @@ public enum ConfigurationLoader {
 
         let body = JSONBody(raw)
 
+        // A warning, not an error: a service that worked yesterday must not
+        // refuse to start over a stray key. Silence is not an option either:
+        // `"notes": false` at the top level reads as "Notes is off", and it is on.
+        for key in raw.keys.sorted() where !knownKeys.contains(key) {
+            warnings.append(moduleKeys.contains(key)
+                ? "'\(key)' at the top level of \(file.path) is ignored, so that module is still enabled. Write it as \"modules\": { \"\(key)\": false }."
+                : "Unknown key '\(key)' in \(file.path) is ignored")
+        }
+
         // --- token -------------------------------------------------------
         // Each `try` is pulled onto its own statement rather than tucked to the
         // right of a `??`, which the compiler rejects.
@@ -267,6 +276,13 @@ public enum ConfigurationLoader {
 
         return LoadResult(configuration: config, warnings: warnings)
     }
+
+    private static let moduleKeys: Set<String> = ["shortcuts", "calendars", "reminders", "notes"]
+    private static let knownKeys: Set<String> = [
+        "host", "port", "token", "token_file", "modules", "allowed_shortcuts", "allowed_origins",
+        "read_only", "loopback_only", "shortcut_timeout_seconds", "max_body_bytes", "request_timeout_seconds",
+        "max_notes_with_body", "note_body_budget_bytes", "rate_limit_per_minute", "log_level",
+    ]
 
     private static func envBool(_ raw: String?) -> Bool? {
         guard let raw = raw?.lowercased() else { return nil }

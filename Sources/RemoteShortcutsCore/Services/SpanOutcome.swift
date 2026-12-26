@@ -40,4 +40,12 @@ public enum SpanOutcome {
         if laterOccurrenceKeptOldTitle { return true }
         return !savedEventStillRecurring && laterOccurrencesRemainInOldSeries
     }
+
+    /// How many occurrences should be left at each start once one is deleted.
+    /// Counted, not a set: a moved occurrence can share a start with another.
+    static func remaining(_ starts: [Date], afterDeleting deleted: Date?) -> [Date: Int] {
+        var counts = Dictionary(starts.map { ($0, 1) }, uniquingKeysWith: +)
+        if let deleted, let count = counts[deleted] { counts[deleted] = count - 1 }
+        return counts
+    }
 }
