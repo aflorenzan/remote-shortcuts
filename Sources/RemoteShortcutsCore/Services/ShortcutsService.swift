@@ -25,8 +25,24 @@ public final class ShortcutsService: @unchecked Sendable {
 
     // MARK: - Listing
 
-    public func list() throws -> [[String: Any]] {
-        let result = try execute(arguments: ["list"], timeout: 30)
+    /// `folder` is a folder name or identifier, or "none" for shortcuts outside
+    /// any folder — the CLI's own vocabulary.
+    public func list(folder: String? = nil) throws -> [[String: Any]] {
+        try listing(folder.map { ["--folder-name=\($0)"] } ?? []).map { name, identifier in
+            ["name": name, "allowed": isAllowed(name), "id": JSONValueOrNull(identifier)]
+        }
+    }
+
+    public func listFolders() throws -> [[String: Any]] {
+        try listing(["--folders"]).map { name, identifier in
+            ["name": name, "id": JSONValueOrNull(identifier)]
+        }
+    }
+
+    private func listing(_ options: [String]) throws -> [(name: String, identifier: String?)] {
+        var result = try execute(arguments: ["list"] + options + ["--show-identifiers"], timeout: 30)
+        // Older CLIs reject the flag as a usage error; names alone still work.
+        if result.exitCode == 64 { result = try execute(arguments: ["list"] + options, timeout: 30) }
         guard result.exitCode == 0 else {
             throw ShortcutsService.translate(result: result, name: nil)
         }
@@ -34,9 +50,15 @@ public final class ShortcutsService: @unchecked Sendable {
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-            .map { name in
-                ["name": name, "allowed": isAllowed(name)]
-            }
+            .map(ShortcutsService.splitIdentifier(_:))
+    }
+
+    /// `Name (UUID)` → name and identifier. Anything else is all name.
+    static func splitIdentifier(_ line: String) -> (name: String, identifier: String?) {
+        guard line.hasSuffix(")"), let open = line.range(of: " (", options: .backwards) else { return (line, nil) }
+        let candidate = String(line[open.upperBound...].dropLast())
+        guard UUID(uuidString: candidate) != nil else { return (line, nil) }
+        return (String(line[..<open.lowerBound]), candidate)
     }
 
     // MARK: - Running
@@ -46,9 +68,24 @@ public final class ShortcutsService: @unchecked Sendable {
         public let output: String
         public let outputIsJSON: Bool
         public let durationSeconds: Double
+        /// The file the shortcut produced, when it is not text or a type was
+        /// asked for. `output` alone used to come back empty for an image.
+        public let data: Data?
     }
 
-    public func run(name: String, input: String?, timeout: Double?) throws -> RunResult {
+    public struct InputFile {
+        public let filename: String
+        public let data: Data
+    }
+
+    /// `outputType` is a Uniform Type Identifier, e.g. `public.png`.
+    public func run(
+        name: String,
+        input: String?,
+        timeout: Double?,
+        files: [InputFile] = [],
+        outputType: String? = nil
+    ) throws -> RunResult {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
             throw APIError.badRequest("Field 'name' must not be empty")
@@ -74,8 +111,25 @@ public final class ShortcutsService: @unchecked Sendable {
             try input.write(to: inputFile, atomically: true, encoding: .utf8)
             arguments += ["--input-path", inputFile.path]
         }
-        let outputFile = scratch.url.appendingPathComponent("output.txt")
+        for (index, file) in files.enumerated() {
+            // One directory each: the shortcut sees the original name, and two
+            // files with the same name do not overwrite one another.
+            let directory = scratch.url.appendingPathComponent("file-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let destination = directory.appendingPathComponent(try ShortcutsService.safeFilename(file.filename))
+            try file.data.write(to: destination)
+            arguments += ["--input-path", destination.path]
+        }
+        // The CLI converts to match the extension, so `.txt` only when text is
+        // what was asked for.
+        let outputFile = scratch.url.appendingPathComponent(outputType == nil ? "output.txt" : "output")
         arguments += ["--output-path", outputFile.path]
+        if let outputType {
+            guard !outputType.isEmpty, outputType.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-".contains($0)) }) else {
+                throw APIError.badRequest("Field 'output_type' must be a Uniform Type Identifier such as public.png")
+            }
+            arguments += ["--output-type", outputType]
+        }
 
         let started = Date()
         let result = try execute(arguments: arguments, timeout: resolvedTimeout)
@@ -85,7 +139,9 @@ public final class ShortcutsService: @unchecked Sendable {
             throw ShortcutsService.translate(result: result, name: trimmedName)
         }
 
-        var output = (try? String(contentsOf: outputFile, encoding: .utf8)) ?? ""
+        let produced = (try? Data(contentsOf: outputFile)) ?? Data()
+        let text = String(data: produced, encoding: .utf8)
+        var output = text ?? ""
         if output.isEmpty { output = result.stdoutString }
         output = output.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -93,8 +149,19 @@ public final class ShortcutsService: @unchecked Sendable {
             name: trimmedName,
             output: output,
             outputIsJSON: ShortcutsService.looksLikeJSON(output),
-            durationSeconds: (duration * 1000).rounded() / 1000
+            durationSeconds: (duration * 1000).rounded() / 1000,
+            data: !produced.isEmpty && (outputType != nil || text == nil) ? produced : nil
         )
+    }
+
+    /// A bare file name, so nothing the caller sends can leave its directory.
+    static func safeFilename(_ raw: String) throws -> String {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != ".", name != "..", name.utf8.count <= 255,
+              !name.contains("/"), !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+            throw APIError.badRequest("'filename' must be a plain file name, without slashes")
+        }
+        return name
     }
 
     /// Shortcuts that return JSON are extremely common in n8n flows, so the

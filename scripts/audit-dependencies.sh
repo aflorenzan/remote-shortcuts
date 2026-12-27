@@ -54,6 +54,9 @@ ALLOWED_IMPORTS=(
     Foundation
     Network
     CoreGraphics
+    CoreLocation
+    CoreServices
+    UniformTypeIdentifiers
     EventKit
     CryptoKit
     Security

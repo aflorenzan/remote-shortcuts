@@ -28,8 +28,14 @@ jobs:
           shellcheck --severity=error scripts/*.sh
 
   test:
-    name: Build and test (macOS)
-    runs-on: macos-14
+    name: Build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and newest images GitHub still hosts. A retired label is
+        # not a red build: the job is cancelled, which reads as nothing at all.
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Swift version
@@ -48,3 +54,18 @@ jobs:
       # step boots the real binary on the default loopback host and talks to it.
       - name: Smoke-test the server on loopback
         run: ./scripts/smoke-test.sh
+
+  # The unit tests cannot touch Calendar or Reminders. This installs the service
+  # the way a person would and drives the real apps through it.
+  integration:
+    name: Real Calendar and Reminders (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install and test
+        run: ./scripts/ci-integration.sh

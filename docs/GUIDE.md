@@ -62,6 +62,7 @@ cd remote-shortcuts
 curl -fsSLO https://github.com/aflorenzan/remote-shortcuts/releases/latest/download/SHA256SUMS
 # download the tarball named in SHA256SUMS, then:
 shasum -a 256 -c SHA256SUMS
+mkdir -p remote-shortcuts
 tar -xzf remote-shortcuts-*-macos-universal.tar.gz -C remote-shortcuts
 cd remote-shortcuts && ./install.sh
 ```
@@ -193,6 +194,10 @@ curl -s -X POST "$BASE/v1/shortcuts/run" \
 }
 ```
 
+It can take files (`input_files`) and give one back (`output_type`, then
+`output_base64`), so a shortcut can sit in the middle of a flow that handles
+PDFs or images.
+
 **Make your shortcut end in a Text action containing JSON.** When the output
 parses, it comes back as `output_json` too, and n8n can read fields from it
 directly instead of parsing a string.
@@ -220,6 +225,13 @@ Dates accept three forms: `2026-09-03T10:00:00Z` (that instant),
 day, local).
 
 ### Recurring events
+
+Create one with a rule. This is the last Friday of every month:
+
+```json
+{ "title": "Payroll", "start": "2026-09-25T09:00:00",
+  "recurrence": { "frequency": "monthly", "days_of_week": ["-1FR"] } }
+```
 
 Every occurrence comes back with its own `id`, which looks like
 `<series_id>/RID=<seconds>`. Send that id back and you are editing **that
@@ -262,6 +274,16 @@ curl -s -X POST "$BASE/v1/reminders/$ID/complete" -H "Authorization: Bearer $TOK
 A `due` with a time gets an alarm automatically, the same as it would in the
 Reminders app. A bare `2026-09-15` does not.
 
+They can repeat, and they can fire at a place instead of a time:
+
+```json
+{ "title": "Buy bread",
+  "alarms": [{ "on": "leave", "location": { "title": "Office", "latitude": 18.47, "longitude": -69.93 } }] }
+```
+
+To empty a field on an existing one, name it: `{ "clear": ["due"] }`. Sending
+`null` does nothing.
+
 ---
 
 ## Notes
@@ -287,6 +309,9 @@ without you having to read it first.
 Note bodies are HTML, because that is how Notes stores them. Send `"format":
 "text"` and yours gets escaped and line-broken for you.
 
+Attachments work both ways: `GET /v1/notes/$ID/attachments` lists them,
+`GET /v1/notes/attachments/$ATTACHMENT_ID` downloads one as a file.
+
 **Bodies are expensive.** `include_body=true` on a listing is capped at 15 notes
 and budgeted by size; a note too large to return comes back with `body_omitted`
 instead of `body`, and the rest of the note is still there. Fetch bodies one
@@ -307,7 +332,7 @@ editing it.
 | `allowed_origins` | `[]` | CIDRs allowed to call. Empty means any address that has the token |
 | `loopback_only` | derived | Refuse anything but localhost, whatever else is set |
 | `read_only` | `false` | Refuse every write. Useful while you are exploring |
-| `calendars`, `reminders`, `notes`, `shortcuts` | `true` | Turn a module off and its routes disappear |
+| `modules` | all `true` | `{ "notes": false }` turns Notes off and its routes disappear. Also `calendars`, `reminders`, `shortcuts` |
 | `allowed_shortcuts` | `[]` | Empty means all. Otherwise only these may run |
 | `shortcut_timeout_seconds` | `120` | |
 | `request_timeout_seconds` | `30` | |

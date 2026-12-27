@@ -75,13 +75,22 @@ public struct RouteBuilder {
             }
             return .json(payload)
         }
+
+        if configuration.modules.calendars || configuration.modules.reminders {
+            router.post("/v1/system/refresh", mutating: false) { request in
+                try request.rejectUnknownQuery(allowed: [])
+                try eventKit.refreshSources()
+                return .json(["refreshing": true])
+            }
+        }
     }
 
     /// Query parameters each listing accepts. Kept next to the routes that use
     /// them so adding a parameter and forgetting this cannot pass review.
-    static let eventQueryParameters: Set<String> = ["start", "end", "calendars", "q", "limit"]
+    static let eventQueryParameters: Set<String> = ["start", "end", "calendars", "q", "limit", "offset"]
     static let reminderQueryParameters: Set<String> = [
-        "lists", "list", "completed", "due_after", "due_before", "q", "limit",
+        "lists", "list", "completed", "due_after", "due_before", "q", "limit", "offset",
+        "completed_after", "completed_before",
     ]
 
     private func endpointCatalogue() -> [String] {
@@ -90,7 +99,10 @@ public struct RouteBuilder {
             "GET /v1/system/permissions", "POST /v1/system/permissions/request",
         ]
         if configuration.modules.shortcuts {
-            endpoints += ["GET /v1/shortcuts", "POST /v1/shortcuts/run"]
+            endpoints += ["GET /v1/shortcuts", "POST /v1/shortcuts/run", "GET /v1/shortcuts/folders"]
+        }
+        if configuration.modules.calendars || configuration.modules.reminders {
+            endpoints += ["POST /v1/system/refresh"]
         }
         if configuration.modules.calendars {
             endpoints += [
@@ -101,6 +113,10 @@ public struct RouteBuilder {
                 "PATCH /v1/calendars/events/:id",
                 "DELETE /v1/calendars/events/:id",
                 "GET /v1/diagnostics/event-resolution/:id",
+                "GET /v1/calendars/sources",
+                "POST /v1/calendars",
+                "PATCH /v1/calendars/:id",
+                "DELETE /v1/calendars/:id",
             ]
         }
         if configuration.modules.reminders {
@@ -111,6 +127,11 @@ public struct RouteBuilder {
                 "PATCH /v1/reminders/:id",
                 "POST /v1/reminders/:id/complete",
                 "DELETE /v1/reminders/:id",
+                "GET /v1/reminders/:id",
+                "GET /v1/reminders/sources",
+                "POST /v1/reminders/lists",
+                "PATCH /v1/reminders/lists/:id",
+                "DELETE /v1/reminders/lists/:id",
             ]
         }
         if configuration.modules.notes {
@@ -121,6 +142,13 @@ public struct RouteBuilder {
                 "GET /v1/notes/:id",
                 "PATCH /v1/notes/:id",
                 "DELETE /v1/notes/:id",
+                "GET /v1/notes/accounts",
+                "POST /v1/notes/folders",
+                "PATCH /v1/notes/folders/:id",
+                "DELETE /v1/notes/folders/:id",
+                "GET /v1/notes/:id/attachments",
+                "POST /v1/notes/:id/attachments",
+                "GET /v1/notes/attachments/:id",
             ]
         }
         return endpoints
@@ -145,6 +173,7 @@ public struct RouteBuilder {
             "reminders": describe(reminders),
             "shortcuts_cli": ShortcutsService.isAvailable() ? "available" : "missing",
             "notes_app": NotesService.isAvailable() ? "available" : "missing",
+            "notes_automation": NotesService.automationAccess(),
         ]
 
         // `not_determined` is the one status a caller cannot act on without
@@ -163,13 +192,19 @@ public struct RouteBuilder {
 
     private func registerShortcuts(_ router: Router) {
         router.get("/v1/shortcuts") { request in
-            try request.rejectUnknownQuery(allowed: [])
-            let items = try shortcuts.list()
+            try request.rejectUnknownQuery(allowed: ["folder"])
+            let items = try shortcuts.list(folder: request.query["folder"])
             return .json([
                 "shortcuts": items,
                 "count": items.count,
                 "allow_list_active": shortcuts.allowListActive,
             ])
+        }
+
+        router.get("/v1/shortcuts/folders") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let folders = try shortcuts.listFolders()
+            return .json(["folders": folders, "count": folders.count])
         }
 
         // Running a shortcut is a POST because it has side effects, even
@@ -207,7 +242,26 @@ public struct RouteBuilder {
             }
         }
 
-        let result = try shortcuts.run(name: name, input: input, timeout: try body.optionalDouble("timeout"))
+        var files: [ShortcutsService.InputFile] = []
+        if body.has("input_files") {
+            guard let items = body.raw["input_files"] as? [[String: Any]] else {
+                throw APIError.badRequest("Field 'input_files' must be an array of {\"filename\", \"base64\"} objects")
+            }
+            files = try items.map { item in
+                let file = JSONBody(item)
+                try file.rejectUnknownFields(allowed: ["filename", "base64"])
+                return ShortcutsService.InputFile(filename: try file.nonEmptyString("filename"), data: try file.base64("base64"))
+            }
+        }
+        let outputType = try body.optionalString("output_type")
+
+        let result = try shortcuts.run(
+            name: name,
+            input: input,
+            timeout: try body.optionalDouble("timeout"),
+            files: files,
+            outputType: outputType
+        )
 
         var payload: [String: Any] = [
             "shortcut": result.name,
@@ -216,6 +270,10 @@ public struct RouteBuilder {
         ]
         if result.outputIsJSON, let decoded = ShortcutsService.decodeJSONOutput(result.output) {
             payload["output_json"] = decoded
+        }
+        if let data = result.data {
+            payload["output_base64"] = data.base64EncodedString()
+            payload["output_bytes"] = data.count
         }
         return .json(payload)
     }
@@ -229,11 +287,13 @@ public struct RouteBuilder {
     private static let eventCreateFields: Set<String> = [
         "title", "start", "end", "all_day", "location", "notes", "url",
         "calendar", "time_zone", "availability", "alarms_minutes_before",
+        "alarms", "recurrence", "structured_location",
     ]
 
     /// Only the update path reads `span`. Sharing one set with create would
     /// accept and ignore it there — the very bug this validation removes.
-    private static let eventUpdateFields: Set<String> = eventCreateFields.union(["span"])
+    private static let eventUpdateFields: Set<String> = eventCreateFields.union(["span", "clear"])
+    static let clearableEventFields: Set<String> = ["location", "notes", "url", "alarms", "recurrence"]
 
     /// Fields rejected on create that ARE valid elsewhere. Saying only
     /// "unknown" leaves the caller to guess; naming the endpoint that takes it
@@ -245,16 +305,18 @@ public struct RouteBuilder {
     private static let unsupportedEventFields: [String: String] = [
         "attendees": "EventKit exposes attendees as read-only, so invitees cannot be set through this API. Create the event and invite people from Calendar, or use a shortcut.",
         "organizer": "EventKit exposes the organizer as read-only.",
-        "recurrence": "Recurrence rules cannot be set through this API yet. Create the series in Calendar and edit occurrences here.",
     ]
 
     private static let reminderFields: Set<String> = [
         "title", "notes", "list", "due", "priority", "completed", "url",
+        "start", "alarms", "recurrence",
     ]
+    static let clearableReminderFields: Set<String> = ["notes", "url", "due", "start", "alarms", "recurrence"]
+    private static let calendarFields: Set<String> = ["title", "color"]
 
-    private static let noteCreateFields: Set<String> = ["title", "body", "format", "folder"]
-    private static let noteUpdateFields: Set<String> = ["body", "append", "prepend", "format"]
-    private static let shortcutFields: Set<String> = ["name", "input", "timeout"]
+    private static let noteCreateFields: Set<String> = ["title", "body", "format", "folder", "account"]
+    private static let noteUpdateFields: Set<String> = ["body", "append", "prepend", "format", "folder"]
+    private static let shortcutFields: Set<String> = ["name", "input", "timeout", "input_files", "output_type"]
 
     // MARK: - Calendars
 
@@ -276,12 +338,15 @@ public struct RouteBuilder {
                 end: end,
                 calendars: request.queryList("calendars"),
                 search: request.query["q"],
-                limit: min(try request.queryInt("limit") ?? 250, 1000)
+                limit: try request.queryCount("limit", default: 250, max: 1000),
+                offset: try request.queryCount("offset", default: 0)
             )
-            let events = try eventKit.events(matching: query)
+            let (events, total) = try eventKit.events(matching: query)
             return .json([
                 "events": events,
                 "count": events.count,
+                // Matches before `limit`, so a truncated page is recognisable.
+                "total": total,
                 "range": ["start": DateParsing.format(start), "end": DateParsing.format(end)],
             ])
         }
@@ -365,6 +430,68 @@ public struct RouteBuilder {
             try request.rejectUnknownQuery(allowed: [])
             return .json(try eventKit.diagnoseResolution(of: try request.parameter("id")))
         }
+
+        // After the event routes: `:id` is greedy and would swallow them.
+        registerCollections(router, path: "/v1/calendars", sources: "/v1/calendars/sources", entity: .event, key: "calendar")
+    }
+
+    /// Calendars and reminder lists are the same EventKit type.
+    private func registerCollections(_ router: Router, path: String, sources: String, entity: EKEntityType, key: String) {
+        router.get(sources) { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let items = try eventKit.listSources(entity: entity)
+            return .json(["sources": items, "count": items.count])
+        }
+
+        router.post(path) { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let body = try request.jsonBody()
+            try body.rejectUnknownFields(allowed: RouteBuilder.calendarFields.union(["source"]))
+            return .json([key: try eventKit.createCalendar(
+                entity: entity,
+                title: try body.nonEmptyString("title"),
+                source: try body.optionalString("source"),
+                color: try body.optionalString("color")
+            )], status: .created)
+        }
+
+        router.patch("\(path)/:id") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let body = try request.jsonBody()
+            try body.rejectUnknownFields(allowed: RouteBuilder.calendarFields)
+            guard body.has("title") || body.has("color") else {
+                throw APIError.badRequest("Provide 'title', 'color' or both")
+            }
+            return .json([key: try eventKit.updateCalendar(
+                entity: entity,
+                identifier: try request.parameter("id"),
+                title: body.has("title") ? try body.nonEmptyString("title") : nil,
+                color: try body.optionalString("color")
+            )])
+        }
+
+        router.delete("\(path)/:id") { request in
+            try request.rejectUnknownQuery(allowed: ["confirm_title"])
+            try eventKit.deleteCalendar(
+                entity: entity,
+                identifier: try request.parameter("id"),
+                confirmTitle: request.query["confirm_title"]
+            )
+            return .json(["deleted": true])
+        }
+    }
+
+    /// Names from `clear`, checked against what can be emptied and against the
+    /// fields being set in the same request.
+    static func clearedFields(from body: JSONBody, allowed: Set<String>) throws -> Set<String> {
+        let names = Set(try body.optionalStringArray("clear") ?? [])
+        guard names.isSubset(of: allowed) else {
+            throw APIError.badRequest("Field 'clear' accepts: \(allowed.sorted().joined(separator: ", "))")
+        }
+        if let both = names.filter(body.has).min() {
+            throw APIError.badRequest("Field '\(both)' is both set and listed in 'clear'")
+        }
+        return names
     }
 
     private func applyCommonEventFields(_ draft: inout EventKitService.EventDraft, from body: JSONBody) throws {
@@ -375,6 +502,19 @@ public struct RouteBuilder {
         draft.calendar = try body.optionalString("calendar")
         draft.timeZone = try body.optionalString("time_zone")
         draft.availability = try body.optionalString("availability")
+        draft.clear = try RouteBuilder.clearedFields(from: body, allowed: RouteBuilder.clearableEventFields)
+        if body.has("alarms"), let raw = body.raw["alarms"] {
+            guard !body.has("alarms_minutes_before") else {
+                throw APIError.badRequest("Send 'alarms' or 'alarms_minutes_before', not both")
+            }
+            draft.detailedAlarms = try EventKitCoding.alarms(from: raw)
+        }
+        if body.has("recurrence"), let raw = body.raw["recurrence"] {
+            draft.recurrence = try EventKitCoding.recurrenceRule(from: raw)
+        }
+        if body.has("structured_location"), let raw = body.raw["structured_location"] {
+            draft.structuredLocation = try EventKitCoding.location(from: raw, field: "structured_location")
+        }
         if body.has("alarms_minutes_before") {
             guard let raw = body.raw["alarms_minutes_before"] as? [Any] else {
                 throw APIError.badRequest("Field 'alarms_minutes_before' must be an array of numbers")
@@ -401,6 +541,9 @@ public struct RouteBuilder {
     // MARK: - Reminders
 
     private func registerReminders(_ router: Router) {
+        // Before the reminder routes: their greedy `:id` would match `lists/…`.
+        registerCollections(router, path: "/v1/reminders/lists", sources: "/v1/reminders/sources", entity: .reminder, key: "list")
+
         router.get("/v1/reminders/lists") { request in
             try request.rejectUnknownQuery(allowed: [])
             let lists = try eventKit.listCalendars(entity: .reminder)
@@ -409,16 +552,25 @@ public struct RouteBuilder {
 
         router.get("/v1/reminders") { request in
             try request.rejectUnknownQuery(allowed: RouteBuilder.reminderQueryParameters)
-            let query = EventKitService.ReminderQuery(
+            var query = EventKitService.ReminderQuery(
                 lists: request.queryList("lists") ?? request.queryList("list"),
                 completed: try request.queryBool("completed"),
                 dueAfter: try request.queryDate("due_after"),
                 dueBefore: try request.queryDate("due_before"),
                 search: request.query["q"],
-                limit: min(try request.queryInt("limit") ?? 250, 1000)
+                limit: try request.queryCount("limit", default: 250, max: 1000)
             )
-            let reminders = try eventKit.reminders(matching: query)
-            return .json(["reminders": reminders, "count": reminders.count])
+            query.offset = try request.queryCount("offset", default: 0)
+            query.completedAfter = try request.queryDate("completed_after")
+            query.completedBefore = try request.queryDate("completed_before")
+            if query.completedAfter != nil || query.completedBefore != nil {
+                guard query.completed != false else {
+                    throw APIError.badRequest("'completed_after' and 'completed_before' only match completed reminders; drop 'completed=false'")
+                }
+                query.completed = true
+            }
+            let (reminders, total) = try eventKit.reminders(matching: query)
+            return .json(["reminders": reminders, "count": reminders.count, "total": total])
         }
 
         router.post("/v1/reminders") { request in
@@ -434,9 +586,10 @@ public struct RouteBuilder {
         router.patch("/v1/reminders/:id") { request in
             try request.rejectUnknownQuery(allowed: [])
             let body = try request.jsonBody()
-            try body.rejectUnknownFields(allowed: RouteBuilder.reminderFields)
+            try body.rejectUnknownFields(allowed: RouteBuilder.reminderFields.union(["clear"]))
             var draft = EventKitService.ReminderDraft()
             draft.title = try body.optionalString("title")
+            draft.clear = try RouteBuilder.clearedFields(from: body, allowed: RouteBuilder.clearableReminderFields)
             try applyCommonReminderFields(&draft, from: body)
             return .json(["reminder": try eventKit.updateReminder(identifier: try request.parameter("id"), draft: draft)])
         }
@@ -455,6 +608,11 @@ public struct RouteBuilder {
             try eventKit.deleteReminder(identifier: try request.parameter("id"))
             return .json(["deleted": true])
         }
+
+        router.get("/v1/reminders/:id") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            return .json(["reminder": try eventKit.reminder(withIdentifier: try request.parameter("id"))])
+        }
     }
 
     private func applyCommonReminderFields(_ draft: inout EventKitService.ReminderDraft, from body: JSONBody) throws {
@@ -468,6 +626,14 @@ public struct RouteBuilder {
         if let raw = try body.optionalString("due") {
             draft.dueHasTime = raw.contains("T") || raw.contains(":")
         }
+        draft.start = try body.optionalDate("start")
+        if let raw = try body.optionalString("start") { draft.startHasTime = raw.contains("T") }
+        if body.has("alarms"), let raw = body.raw["alarms"] {
+            draft.detailedAlarms = try EventKitCoding.alarms(from: raw)
+        }
+        if body.has("recurrence"), let raw = body.raw["recurrence"] {
+            draft.recurrence = try EventKitCoding.recurrenceRule(from: raw)
+        }
     }
 
     // MARK: - Notes
@@ -480,7 +646,11 @@ public struct RouteBuilder {
         }
 
         router.get("/v1/notes") { request in
-            try request.rejectUnknownQuery(allowed: ["folder", "q", "limit", "include_body"])
+            try request.rejectUnknownQuery(allowed: ["folder", "q", "limit", "include_body", "offset", "search_in"])
+            let searchIn = request.query["search_in"] ?? "title"
+            guard ["title", "body"].contains(searchIn) else {
+                throw APIError.badRequest("'search_in' must be 'title' or 'body'")
+            }
             let includeBody = try request.queryBool("include_body") ?? false
             let requestedLimit = try request.queryInt("limit")
             var limit = min(requestedLimit ?? 50, 500)
@@ -513,18 +683,76 @@ public struct RouteBuilder {
                 folder: request.query["folder"],
                 search: request.query["q"],
                 limit: limit,
-                includeBody: includeBody
+                includeBody: includeBody,
+                offset: try request.queryCount("offset", default: 0),
+                searchBody: searchIn == "body"
             )
             var payload: [String: Any] = ["notes": items, "count": items.count]
             if clamped {
                 payload["limit_applied"] = limit
-                payload["note"] = "Limited to \(limit) notes because 'include_body' was set; there may be more. Ask for them in pages, or raise 'max_notes_with_body' in the config."
+                payload["note"] = "Limited to \(limit) notes because 'include_body' was set; there may be more. Ask for them with 'offset', or raise 'max_notes_with_body' in the config."
             }
             let omitted = items.filter { $0["body_omitted"] != nil }.count
             if omitted > 0 {
                 payload["bodies_omitted"] = omitted
             }
             return .json(payload)
+        }
+
+        router.get("/v1/notes/accounts") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let accounts = try notes.listAccounts()
+            return .json(["accounts": accounts, "count": accounts.count])
+        }
+
+        router.post("/v1/notes/folders") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let body = try request.jsonBody()
+            try body.rejectUnknownFields(allowed: ["name", "account", "parent"])
+            return .json(["folder": try notes.createFolder(
+                name: try body.nonEmptyString("name"),
+                account: try body.optionalString("account"),
+                parent: try body.optionalString("parent")
+            )], status: .created)
+        }
+
+        // Folder and attachment routes come before the greedy `/v1/notes/:id`.
+        router.patch("/v1/notes/folders/:id") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let body = try request.jsonBody()
+            try body.rejectUnknownFields(allowed: ["name"])
+            return .json(["folder": try notes.renameFolder(id: try request.noteObjectID(), name: try body.nonEmptyString("name"))])
+        }
+
+        router.delete("/v1/notes/folders/:id") { request in
+            try request.rejectUnknownQuery(allowed: ["confirm_name"])
+            try notes.deleteFolder(id: try request.noteObjectID(), confirmName: request.query["confirm_name"])
+            return .json(["deleted": true])
+        }
+
+        router.get("/v1/notes/:id/attachments") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let items = try notes.listAttachments(noteID: try request.parameter("id"))
+            return .json(["attachments": items, "count": items.count])
+        }
+
+        router.post("/v1/notes/:id/attachments") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let body = try request.jsonBody()
+            try body.rejectUnknownFields(allowed: ["filename", "base64"])
+            let items = try notes.addAttachment(
+                noteID: try request.parameter("id"),
+                filename: try body.nonEmptyString("filename"),
+                data: try body.base64("base64")
+            )
+            return .json(["attachments": items, "count": items.count], status: .created)
+        }
+
+        // The file itself, not JSON: n8n's HTTP node takes it as binary data.
+        router.get("/v1/notes/attachments/:id") { request in
+            try request.rejectUnknownQuery(allowed: [])
+            let file = try notes.attachment(id: try request.noteObjectID())
+            return .file(file.data, name: file.name)
         }
 
         router.get("/v1/notes/:id") { request in
@@ -556,7 +784,8 @@ public struct RouteBuilder {
                 title: try body.nonEmptyString("title"),
                 body: try body.optionalString("body") ?? "",
                 folder: try body.optionalString("folder"),
-                isHTML: format == "html"
+                isHTML: format == "html",
+                account: try body.optionalString("account")
             )
             return .json(["note": note], status: .created)
         }
@@ -575,8 +804,9 @@ public struct RouteBuilder {
             }
             edit.isHTML = format == "html"
 
-            guard edit.body != nil || edit.append != nil || edit.prepend != nil else {
-                throw APIError.badRequest("Provide at least one of 'body', 'append' or 'prepend'")
+            edit.folder = try body.optionalString("folder")
+            guard edit.body != nil || edit.append != nil || edit.prepend != nil || edit.folder != nil else {
+                throw APIError.badRequest("Provide at least one of 'body', 'append', 'prepend' or 'folder'")
             }
             return .json(["note": try notes.updateNote(id: try request.parameter("id"), edit: edit)])
         }

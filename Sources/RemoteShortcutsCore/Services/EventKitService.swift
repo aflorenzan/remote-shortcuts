@@ -267,14 +267,139 @@ public final class EventKitService: @unchecked Sendable {
     public func listCalendars(entity: EKEntityType) throws -> [[String: Any]] {
         try requireAccess(entity)
         return try sync { store in
-            store.calendars(for: entity)
+            let fallback = entity == .event ? store.defaultCalendarForNewEvents : store.defaultCalendarForNewReminders()
+            return store.calendars(for: entity)
                 .filter { !EventKitService.isPlaceholder($0) }
-                .map(EventKitService.serialise(calendar:))
+                .map { calendar in
+                    var payload = EventKitService.serialise(calendar: calendar)
+                    payload["is_default"] = calendar.calendarIdentifier == fallback?.calendarIdentifier
+                    return payload
+                }
+        }
+    }
+
+    /// The accounts calendars and lists live in: iCloud, Google, On My Mac…
+    public func listSources(entity: EKEntityType) throws -> [[String: Any]] {
+        try requireAccess(entity)
+        return try sync { store in
+            store.sources.map { source in
+                [
+                    "id": source.sourceIdentifier,
+                    "title": source.title,
+                    "type": EventKitService.describe(sourceType: source.sourceType),
+                    "count": source.calendars(for: entity).count,
+                    "is_delegate": source.isDelegate,
+                ]
+            }
+        }
+    }
+
+    public func createCalendar(entity: EKEntityType, title: String, source: String?, color: String?) throws -> [String: Any] {
+        try requireAccess(entity)
+        let cgColor = try color.map(EventKitCoding.color(fromHex:))
+        return try sync { store in
+            let calendar = EKCalendar(for: entity, eventStore: store)
+            calendar.title = title
+            calendar.source = try self.resolveSource(source, entity: entity, in: store)
+            if let cgColor { calendar.cgColor = cgColor }
+            try EventKitService.save(calendar, in: store)
+            return EventKitService.serialise(calendar: calendar)
+        }
+    }
+
+    public func updateCalendar(entity: EKEntityType, identifier: String, title: String?, color: String?) throws -> [String: Any] {
+        try requireAccess(entity)
+        let cgColor = try color.map(EventKitCoding.color(fromHex:))
+        return try sync { store in
+            let calendar = try self.calendar(withExactIdentifier: identifier, entity: entity, in: store)
+            if let title { calendar.title = title }
+            if let cgColor { calendar.cgColor = cgColor }
+            try EventKitService.save(calendar, in: store)
+            return EventKitService.serialise(calendar: calendar)
+        }
+    }
+
+    /// Takes every item in it along, on every device that syncs the account, so
+    /// the caller has to repeat the title: an id from the wrong n8n item is
+    /// otherwise indistinguishable from the right one.
+    public func deleteCalendar(entity: EKEntityType, identifier: String, confirmTitle: String?) throws {
+        try requireAccess(entity)
+        try sync { store in
+            let calendar = try self.calendar(withExactIdentifier: identifier, entity: entity, in: store)
+            guard confirmTitle == calendar.title else {
+                throw APIError.badRequest("Deleting '\(calendar.title)' deletes everything in it. Repeat its exact title in the query to confirm: ?confirm_title=…")
+            }
+            do {
+                try store.removeCalendar(calendar, commit: true)
+            } catch {
+                throw APIError.upstreamFailure("macOS rejected the deletion: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// By identifier only, never by title: `/v1/calendars/events/` with an empty
+    /// id arrives here as a calendar called "events".
+    private func calendar(withExactIdentifier identifier: String, entity: EKEntityType, in store: EKEventStore) throws -> EKCalendar {
+        guard let calendar = store.calendar(withIdentifier: identifier),
+              calendar.allowedEntityTypes.contains(entity == .event ? .event : .reminder) else {
+            throw APIError.notFound("No calendar or list with id '\(identifier)'. This endpoint takes the 'id', not the title.")
+        }
+        guard !calendar.isImmutable else {
+            throw APIError.forbidden("'\(calendar.title)' cannot be changed: its account does not allow it.")
+        }
+        return calendar
+    }
+
+    private func resolveSource(_ reference: String?, entity: EKEntityType, in store: EKEventStore) throws -> EKSource {
+        if let reference {
+            guard let source = store.source(withIdentifier: reference)
+                ?? store.sources.first(where: { $0.title.compare(reference, options: .caseInsensitive) == .orderedSame }) else {
+                throw APIError.notFound("No account named or identified by '\(reference)'. See the 'sources' endpoint.")
+            }
+            return source
+        }
+        let fallback = entity == .event ? store.defaultCalendarForNewEvents : store.defaultCalendarForNewReminders()
+        guard let source = fallback?.source ?? store.sources.first(where: { $0.sourceType == .local }) else {
+            throw APIError.unprocessable("This Mac has no default account for that. Pass 'source' explicitly.")
+        }
+        return source
+    }
+
+    private static func save(_ calendar: EKCalendar, in store: EKEventStore) throws {
+        do {
+            try store.saveCalendar(calendar, commit: true)
+        } catch {
+            throw APIError.upstreamFailure("macOS rejected the change: \(error.localizedDescription)")
+        }
+    }
+
+    /// Asks macOS to pull remote accounts now instead of on its own schedule.
+    /// Returns before the sync finishes; EventKit offers no completion for it.
+    public func refreshSources() throws {
+        try sync { $0.refreshSourcesIfNecessary() }
+    }
+
+    static func describe(sourceType: EKSourceType) -> String {
+        switch sourceType {
+        case .local: return "local"
+        case .exchange: return "exchange"
+        case .calDAV: return "caldav"
+        case .mobileMe: return "icloud"
+        case .subscribed: return "subscribed"
+        case .birthdays: return "birthdays"
+        @unknown default: return "unknown"
         }
     }
 
     static func serialise(calendar: EKCalendar) -> [String: Any] {
-        [
+        var availabilities: [String] = []
+        for (mask, name) in [
+            (EKCalendarEventAvailabilityMask.busy, "busy"), (.free, "free"),
+            (.tentative, "tentative"), (.unavailable, "unavailable"),
+        ] where calendar.supportedEventAvailabilities.contains(mask) {
+            availabilities.append(name)
+        }
+        return [
             "id": calendar.calendarIdentifier,
             "title": calendar.title,
             "type": describe(calendarType: calendar.type),
@@ -282,6 +407,10 @@ public final class EventKitService: @unchecked Sendable {
             "allows_modification": calendar.allowsContentModifications,
             "is_subscribed": calendar.isSubscribed,
             "color": JSONValueOrNull(calendar.cgColor.flatMap(EventKitService.hexString(from:))),
+            "source_id": JSONValueOrNull(calendar.source?.sourceIdentifier),
+            "source_type": JSONValueOrNull(calendar.source.map { describe(sourceType: $0.sourceType) }),
+            "is_immutable": calendar.isImmutable,
+            "supported_availabilities": availabilities,
         ]
     }
 
@@ -354,17 +483,20 @@ public final class EventKitService: @unchecked Sendable {
         public var calendars: [String]?
         public var search: String?
         public var limit: Int
+        public var offset: Int
 
-        public init(start: Date, end: Date, calendars: [String]? = nil, search: String? = nil, limit: Int = 250) {
+        public init(start: Date, end: Date, calendars: [String]? = nil, search: String? = nil, limit: Int = 250, offset: Int = 0) {
             self.start = start
             self.end = end
             self.calendars = calendars
             self.search = search
             self.limit = limit
+            self.offset = offset
         }
     }
 
-    public func events(matching query: EventQuery) throws -> [[String: Any]] {
+    /// `total` counts every match, before `offset` and `limit`.
+    public func events(matching query: EventQuery) throws -> (items: [[String: Any]], total: Int) {
         try requireAccess(.event)
         guard query.end > query.start else {
             throw APIError.badRequest("'end' must be after 'start'")
@@ -390,10 +522,11 @@ public final class EventKitService: @unchecked Sendable {
                 }
             }
 
-            return events
+            let page = events
                 .sorted { ($0.startDate ?? .distantPast) < ($1.startDate ?? .distantPast) }
+                .dropFirst(query.offset)
                 .prefix(query.limit)
-                .map(EventKitService.serialise(event:))
+            return (page.map(EventKitService.serialise(event:)), events.count)
         }
     }
 
@@ -578,6 +711,14 @@ public final class EventKitService: @unchecked Sendable {
         /// Minutes before the start; negative values are normalised.
         public var alarms: [Int]?
         public var availability: String?
+        /// Every alarm EventKit supports; `alarms` above is the short form.
+        public var detailedAlarms: [EKAlarm]?
+        public var recurrence: EKRecurrenceRule?
+        public var structuredLocation: EKStructuredLocation?
+        /// Fields to empty. A `null` in the body has always been ignored, and
+        /// n8n sends `null` for an expression with no value, so clearing has to
+        /// be asked for by name.
+        public var clear: Set<String> = []
 
         public init() {}
     }
@@ -639,6 +780,9 @@ public final class EventKitService: @unchecked Sendable {
             guard event.calendar?.allowsContentModifications ?? false else {
                 throw APIError.forbidden("Event belongs to a read-only calendar.")
             }
+            if wasRecurring, span == .thisEvent, draft.recurrence != nil || draft.clear.contains("recurrence") {
+                throw APIError.badRequest("Changing how a series repeats affects its later occurrences: send \"span\": \"future_events\".")
+            }
 
             // Same phantom as in `deleteEvent`, with a nastier outcome: saving
             // the resolved master with `.thisEvent` makes EventKit
@@ -685,7 +829,9 @@ public final class EventKitService: @unchecked Sendable {
             //
             // It stays because a wrong 200 on a calendar write is expensive and
             // this costs one query, and it is tuned to stay quiet.
-            if span == .futureEvents, wasRecurring,
+            // Not when the rule itself changed: a series told to stop repeating
+            // is supposed to lose its rule.
+            if span == .futureEvents, wasRecurring, draft.recurrence == nil, !draft.clear.contains("recurrence"),
                self.futureEventsOnlyDetached(
                    savedEvent: event,
                    seriesIdentifier: seriesIdentifier,
@@ -743,10 +889,38 @@ public final class EventKitService: @unchecked Sendable {
                 )
             }
 
+            let before = wasRecurring && span == .thisEvent
+                ? self.occurrences(ofSeries: seriesIdentifier, around: deletionStart, calendar: deletionCalendar, in: store)
+                : nil
+
             do {
                 try store.remove(event, span: span, commit: true)
             } catch {
                 throw APIError.upstreamFailure("Calendar rejected the deletion: \(error.localizedDescription)")
+            }
+
+            // Deleting the last occurrence of a series makes EventKit shorten
+            // its rule. Shortened to a single repeat, the series becomes a
+            // one-off on its first date, even if that date had been deleted, or
+            // was the one just deleted: the event comes back. Whatever is there
+            // beyond "what there was, minus this one" goes. That is only ever
+            // one event; more would be something else, and not ours to delete.
+            if let before {
+                var expected = SpanOutcome.remaining(before.compactMap(\.startDate), afterDeleting: deletionStart)
+                let revived = self.occurrences(ofSeries: seriesIdentifier, around: deletionStart, calendar: deletionCalendar, in: store).filter {
+                    guard let start = $0.startDate else { return false }
+                    guard let count = expected[start], count > 0 else { return true }
+                    expected[start] = count - 1
+                    return false
+                }
+                guard revived.count <= 1 else {
+                    throw APIError.upstreamFailure("The occurrence was deleted, but \(revived.count) others appeared in the series. They were left alone: check it in Calendar.")
+                }
+                do {
+                    try revived.first.map { try store.remove($0, span: .thisEvent, commit: true) }
+                } catch {
+                    throw APIError.upstreamFailure("Calendar put back an occurrence that had been deleted, and removing it failed: \(error.localizedDescription)")
+                }
             }
 
             // Confirm the occurrence actually went away rather than trusting
@@ -804,6 +978,21 @@ public final class EventKitService: @unchecked Sendable {
         return store.events(matching: predicate).first { candidate in
             EventReference.baseIdentifier(of: candidate.eventIdentifier ?? "") == base
                 && abs((candidate.startDate ?? .distantPast).timeIntervalSince(start)) < 1
+        }
+    }
+
+    /// Every occurrence of a series within two years either side of `date`,
+    /// which is as wide as one EventKit query goes.
+    private func occurrences(ofSeries identifier: String?, around date: Date?, calendar: EKCalendar?, in store: EKEventStore) -> [EKEvent] {
+        guard let identifier, let date else { return [] }
+        let reach: TimeInterval = 2 * 365 * 24 * 3600
+        let predicate = store.predicateForEvents(
+            withStart: date.addingTimeInterval(-reach),
+            end: date.addingTimeInterval(reach),
+            calendars: calendar.map { [$0] }
+        )
+        return store.events(matching: predicate).filter {
+            EventReference.baseIdentifier(of: $0.eventIdentifier ?? "") == identifier
         }
     }
 
@@ -896,7 +1085,19 @@ public final class EventKitService: @unchecked Sendable {
     }
 
     private static func apply(_ draft: EventDraft, to event: EKEvent) throws {
+        if draft.clear.contains("location") {
+            event.structuredLocation = nil
+            event.location = nil
+        }
+        if draft.clear.contains("notes") { event.notes = nil }
+        if draft.clear.contains("url") { event.url = nil }
+        if draft.clear.contains("alarms") { event.alarms = nil }
+        if draft.clear.contains("recurrence") { event.recurrenceRules = nil }
+
         if let location = draft.location { event.location = location }
+        if let place = draft.structuredLocation { event.structuredLocation = place }
+        if let rule = draft.recurrence { event.recurrenceRules = [rule] }
+        if let alarms = draft.detailedAlarms { event.alarms = alarms }
         if let notes = draft.notes { event.notes = notes }
         if let raw = draft.url {
             guard let url = URL(string: raw), url.scheme != nil else {
@@ -959,22 +1160,42 @@ public final class EventKitService: @unchecked Sendable {
             "is_recurring": event.hasRecurrenceRules,
             "status": describe(status: event.status),
             "last_modified": DateParsing.formatOptional(event.lastModifiedDate),
+            "created": DateParsing.formatOptional(event.creationDate),
+            "availability": describe(availability: event.availability),
+            // The server-side UID: the same on every device, unlike `id`.
+            "external_id": JSONValueOrNull(event.calendarItemExternalIdentifier),
+            "is_detached": event.isDetached,
+            // Where the series put it, which a moved occurrence's `start` is not.
+            "occurrence_date": DateParsing.formatOptional(event.occurrenceDate),
         ]
 
         if let alarms = event.alarms, !alarms.isEmpty {
-            payload["alarms_minutes_before"] = alarms.map { Int((-$0.relativeOffset / 60).rounded()) }
+            payload["alarms_minutes_before"] = alarms.map { EventKitCoding.minutesBefore($0, start: event.startDate) }
+            payload["alarms"] = alarms.map(EventKitCoding.serialise(alarm:))
         }
+        if let rule = event.recurrenceRules?.first {
+            payload["recurrence"] = EventKitCoding.serialise(recurrence: rule)
+        }
+        if let place = event.structuredLocation, place.geoLocation != nil {
+            payload["structured_location"] = EventKitCoding.serialise(location: place)
+        }
+        if let contact = event.birthdayContactIdentifier { payload["birthday_contact_id"] = contact }
         if let attendees = event.attendees, !attendees.isEmpty {
             payload["attendees"] = attendees.map { attendee -> [String: Any] in
                 [
                     "name": JSONValueOrNull(attendee.name),
                     "email": attendee.url.absoluteString.replacingOccurrences(of: "mailto:", with: ""),
                     "status": describe(participantStatus: attendee.participantStatus),
+                    "role": describe(participantRole: attendee.participantRole),
+                    "type": describe(participantType: attendee.participantType),
+                    "is_current_user": attendee.isCurrentUser,
                 ]
             }
         }
         if let organizer = event.organizer {
             payload["organizer"] = organizer.name ?? organizer.url.absoluteString
+            payload["organizer_email"] = organizer.url.absoluteString.replacingOccurrences(of: "mailto:", with: "")
+            payload["organizer_is_current_user"] = organizer.isCurrentUser
         }
         return payload
     }
@@ -1003,6 +1224,39 @@ public final class EventKitService: @unchecked Sendable {
         }
     }
 
+    static func describe(availability: EKEventAvailability) -> String {
+        switch availability {
+        case .notSupported: return "not_supported"
+        case .busy: return "busy"
+        case .free: return "free"
+        case .tentative: return "tentative"
+        case .unavailable: return "unavailable"
+        @unknown default: return "unknown"
+        }
+    }
+
+    static func describe(participantRole: EKParticipantRole) -> String {
+        switch participantRole {
+        case .unknown: return "unknown"
+        case .required: return "required"
+        case .optional: return "optional"
+        case .chair: return "chair"
+        case .nonParticipant: return "non_participant"
+        @unknown default: return "unknown"
+        }
+    }
+
+    static func describe(participantType: EKParticipantType) -> String {
+        switch participantType {
+        case .unknown: return "unknown"
+        case .person: return "person"
+        case .room: return "room"
+        case .resource: return "resource"
+        case .group: return "group"
+        @unknown default: return "unknown"
+        }
+    }
+
     // MARK: - Reminders
 
     public struct ReminderQuery {
@@ -1010,6 +1264,9 @@ public final class EventKitService: @unchecked Sendable {
         public var completed: Bool?
         public var dueAfter: Date?
         public var dueBefore: Date?
+        public var offset = 0
+        public var completedAfter: Date?
+        public var completedBefore: Date?
         public var search: String?
         public var limit: Int
 
@@ -1030,7 +1287,7 @@ public final class EventKitService: @unchecked Sendable {
         }
     }
 
-    public func reminders(matching query: ReminderQuery) throws -> [[String: Any]] {
+    public func reminders(matching query: ReminderQuery) throws -> (items: [[String: Any]], total: Int) {
         try requireAccess(.reminder)
 
         return try sync { store in
@@ -1047,7 +1304,7 @@ public final class EventKitService: @unchecked Sendable {
                 )
             case .some(true):
                 predicate = store.predicateForCompletedReminders(
-                    withCompletionDateStarting: nil, ending: nil, calendars: calendars
+                    withCompletionDateStarting: query.completedAfter, ending: query.completedBefore, calendars: calendars
                 )
             case .none:
                 predicate = store.predicateForReminders(in: calendars)
@@ -1082,10 +1339,18 @@ public final class EventKitService: @unchecked Sendable {
                 }
             }
 
-            return reminders
+            let page = reminders
                 .sorted { EventKitService.sortKey($0) < EventKitService.sortKey($1) }
+                .dropFirst(query.offset)
                 .prefix(query.limit)
-                .map(EventKitService.serialise(reminder:))
+            return (page.map(EventKitService.serialise(reminder:)), reminders.count)
+        }
+    }
+
+    public func reminder(withIdentifier identifier: String) throws -> [String: Any] {
+        try requireAccess(.reminder)
+        return try sync { store in
+            EventKitService.serialise(reminder: try self.fetchReminder(identifier: identifier, in: store))
         }
     }
 
@@ -1093,7 +1358,11 @@ public final class EventKitService: @unchecked Sendable {
     /// calendar, which EventKit does not always populate. Resolving against
     /// `Calendar.current` avoids silently reporting every due date as null.
     static func dueDate(of reminder: EKReminder) -> Date? {
-        guard let components = reminder.dueDateComponents else { return nil }
+        date(from: reminder.dueDateComponents)
+    }
+
+    private static func date(from components: DateComponents?) -> Date? {
+        guard let components else { return nil }
         if let date = components.date { return date }
         return Calendar.current.date(from: components)
     }
@@ -1112,7 +1381,12 @@ public final class EventKitService: @unchecked Sendable {
         public var priority: Int?
         public var completed: Bool?
         public var url: String?
-        public var alarms: [Date]?
+        public var start: Date?
+        public var startHasTime: Bool = true
+        public var detailedAlarms: [EKAlarm]?
+        public var recurrence: EKRecurrenceRule?
+        /// See `EventDraft.clear`.
+        public var clear: Set<String> = []
 
         public init() {}
     }
@@ -1194,25 +1468,50 @@ public final class EventKitService: @unchecked Sendable {
             }
             reminder.url = url
         }
-        if let due = draft.due {
-            let units: Set<Calendar.Component> = draft.dueHasTime
-                ? [.year, .month, .day, .hour, .minute, .second]
-                : [.year, .month, .day]
-            reminder.dueDateComponents = Calendar.current.dateComponents(units, from: due)
+        if draft.clear.contains("notes") { reminder.notes = nil }
+        if draft.clear.contains("url") { reminder.url = nil }
+        if draft.clear.contains("start") { reminder.startDateComponents = nil }
+        if draft.clear.contains("recurrence") { reminder.recurrenceRules = nil }
+        if draft.clear.contains("alarms") { reminder.alarms = nil }
+
+        if let start = draft.start {
+            reminder.startDateComponents = components(from: start, hasTime: draft.startHasTime)
+        }
+        if draft.due != nil || draft.clear.contains("due") {
+            // The alarm that marks the due time moves with it. Leaving it behind
+            // made a rescheduled reminder ring at the old time and not the new.
+            let previous = dueDate(of: reminder)
+            let marksDue = (reminder.alarms ?? []).filter { alarm in
+                guard let date = alarm.absoluteDate, let previous else { return false }
+                return abs(date.timeIntervalSince(previous)) < 1
+            }
+            marksDue.forEach(reminder.removeAlarm)
+
+            reminder.dueDateComponents = draft.due.map { components(from: $0, hasTime: draft.dueHasTime) }
             // Without an alarm a timed reminder never notifies, which surprises
             // everyone the first time. Match what the Reminders app does.
-            if draft.dueHasTime, reminder.alarms?.isEmpty ?? true {
+            if let due = draft.due, draft.dueHasTime, !marksDue.isEmpty || (reminder.alarms?.isEmpty ?? true) {
                 reminder.addAlarm(EKAlarm(absoluteDate: due))
             }
         }
-        if let alarms = draft.alarms {
-            reminder.alarms?.forEach { reminder.removeAlarm($0) }
-            for date in alarms { reminder.addAlarm(EKAlarm(absoluteDate: date)) }
+        if let alarms = draft.detailedAlarms { reminder.alarms = alarms }
+        if let rule = draft.recurrence {
+            guard reminder.dueDateComponents != nil else {
+                throw APIError.badRequest("A repeating reminder needs a 'due' date")
+            }
+            reminder.recurrenceRules = [rule]
         }
     }
 
+    private static func components(from date: Date, hasTime: Bool) -> DateComponents {
+        Calendar.current.dateComponents(
+            hasTime ? [.year, .month, .day, .hour, .minute, .second] : [.year, .month, .day],
+            from: date
+        )
+    }
+
     static func serialise(reminder: EKReminder) -> [String: Any] {
-        [
+        var payload: [String: Any] = [
             "id": reminder.calendarItemIdentifier,
             "title": reminder.title ?? "",
             "notes": JSONValueOrNull(reminder.notes),
@@ -1225,6 +1524,18 @@ public final class EventKitService: @unchecked Sendable {
             "url": JSONValueOrNull(reminder.url?.absoluteString),
             "created": DateParsing.formatOptional(reminder.creationDate),
             "last_modified": DateParsing.formatOptional(reminder.lastModifiedDate),
+            // Distinguishes "due that day" from "due at midnight": `due` cannot.
+            "due_all_day": reminder.dueDateComponents.map { $0.hour == nil } ?? false,
+            "start": DateParsing.formatOptional(date(from: reminder.startDateComponents)),
+            "external_id": JSONValueOrNull(reminder.calendarItemExternalIdentifier),
+            "is_recurring": reminder.hasRecurrenceRules,
         ]
+        if let alarms = reminder.alarms, !alarms.isEmpty {
+            payload["alarms"] = alarms.map(EventKitCoding.serialise(alarm:))
+        }
+        if let rule = reminder.recurrenceRules?.first {
+            payload["recurrence"] = EventKitCoding.serialise(recurrence: rule)
+        }
+        return payload
     }
 }

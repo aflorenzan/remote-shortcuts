@@ -168,6 +168,13 @@ public struct JSONBody {
         }
     }
 
+    public func base64(_ key: String) throws -> Data {
+        guard let data = Data(base64Encoded: try string(key), options: .ignoreUnknownCharacters) else {
+            throw APIError.badRequest("Field '\(key)' must be base64")
+        }
+        return data
+    }
+
     public func optionalDate(_ key: String) throws -> Date? {
         guard has(key) else { return nil }
         let raw = try string(key)

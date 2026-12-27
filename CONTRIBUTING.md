@@ -40,8 +40,8 @@ config, so `remote-shortcuts init` first if you have not installed yet.
   the pieces an attacker interacts with.
 - `shellcheck scripts/*.sh` is clean if you touched shell.
 
-CI runs the tests on a real macOS runner, so anything EventKit-specific gets
-compiled even though it cannot be exercised without a signed-in account.
+CI runs the tests on real Macs, and a second job installs the service there and
+drives the real Calendar, Reminders and Notes with local accounts.
 
 ## House style
 
@@ -61,14 +61,14 @@ Match the surrounding code. A few conventions worth naming:
 
 ## Testing against real Apple apps
 
-The unit tests deliberately do not touch EventKit or Notes — they would need a
-signed-in Mac with real data and would be flaky. If you change those services,
-exercise them by hand and say what you did in the pull request:
+The unit tests deliberately do not touch the apps. `scripts/integration-test.py`
+does: it drives an installed server, works only in a calendar, a list and a
+folder it creates, and removes them. Add a check there when you change one of
+those services.
 
-```bash
-TOKEN=$(remote-shortcuts token show)
-curl -sS -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/v1/calendars | head
-```
+It does not cover iCloud, Google or Exchange accounts, or running a shortcut.
+If a change depends on one of those, exercise it by hand and say so in the pull
+request.
 
 ## Reporting security issues
 

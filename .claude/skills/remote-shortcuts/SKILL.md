@@ -88,6 +88,17 @@ plain `series_id`. Send the **composite id** to act on that occurrence; send the
 **bare series_id** and `future_events` rewrites the series from its beginning.
 Pick deliberately — they do different things and both return 200.
 
+### `null` does not clear a field
+
+It is ignored, because n8n sends it for an empty expression. To empty a field on
+`PATCH`, name it: `{"clear": ["due", "notes"]}`.
+
+### Deleting a calendar, list or folder takes everything in it
+
+On every device. The API wants the exact title back (`?confirm_title=…`, or
+`confirm_name` for Notes folders). Ask the person before supplying it; do not
+read it from the listing just to satisfy the check.
+
 ### Note ids contain slashes — percent-encode them
 
 Ids look like `x-coredata://UUID/ICNote/p123`. Unencoded, the path is

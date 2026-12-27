@@ -208,13 +208,14 @@ GET    /v1/health                   Liveness (no auth)
 GET    /v1/system/permissions       Which macOS permissions are granted
 
 GET    /v1/shortcuts                List shortcuts
-POST   /v1/shortcuts/run            Run one, with input, and get its output
+POST   /v1/shortcuts/run            Run one, with text or files, and get its output
 
 GET    /v1/calendars                List calendars across all accounts
 GET    /v1/calendars/events         Query events by range, calendar, text
 POST   /v1/calendars/events         Create an event
 PATCH  /v1/calendars/events/:id     Update an event
 DELETE /v1/calendars/events/:id     Delete an event
+POST   /v1/calendars                Create a calendar (also PATCH, DELETE /:id)
 
 GET    /v1/reminders/lists          List reminder lists
 GET    /v1/reminders                Query reminders
@@ -222,6 +223,7 @@ POST   /v1/reminders                Create a reminder
 PATCH  /v1/reminders/:id            Update a reminder
 POST   /v1/reminders/:id/complete   Mark done
 DELETE /v1/reminders/:id            Delete a reminder
+POST   /v1/reminders/lists          Create a list (also PATCH, DELETE /:id)
 
 GET    /v1/notes/folders            List Notes folders
 GET    /v1/notes                    List/search notes
@@ -229,6 +231,9 @@ GET    /v1/notes/:id                Read one note, with body
 POST   /v1/notes                    Create a note
 PATCH  /v1/notes/:id                Replace, append or prepend content
 DELETE /v1/notes/:id                Move to Recently Deleted
+POST   /v1/notes/folders            Create a folder (also PATCH, DELETE /:id)
+GET    /v1/notes/:id/attachments    List attachments (POST adds one)
+GET    /v1/notes/attachments/:id    Download one
 ```
 
 Errors are always JSON, with a stable `code` and a hint about what to do:
